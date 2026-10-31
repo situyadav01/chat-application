@@ -1,0 +1,6 @@
+# Local environment files can contain passwords and connection strings.
+.env
+.env.*
+!.env.example
+
+node_modules/
