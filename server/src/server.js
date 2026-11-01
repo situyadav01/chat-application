@@ -1,0 +1,425 @@
+import express from 'express'
+import cors from 'cors'
+import dotenv from 'dotenv'
+import mongoose from 'mongoose'
+import { createServer } from 'node:http'
+import { Server } from 'socket.io'
+import healthRouter from './routes/health.js'
+import authRouter from './routes/auth.js'
+import usersRouter from './routes/users.js'
+import messagesRouter from './routes/messages.js'
+import chatsRouter from './routes/chats.js'
+import Message from './models/Message.js'
+import ConnectionRequest from './models/ConnectionRequest.js'
+import User from './models/User.js'
+import { getCookie, verifySession } from './middleware/requireAuth.js'
+import { getAcceptedConnection, getBlockStatus, otherUserId, usersAreBlocked } from './utils/connections.js'
+import { extractLinks } from './utils/links.js'
+import { processExpiredAssets } from './utils/assetCleanup.js'
+import { randomUUID } from 'node:crypto'
+
+dotenv.config()
+
+const app = express()
+const PORT = process.env.PORT || 5000
+const httpServer = createServer(app)
+const io = new Server(httpServer, { cors: { origin: 'http://localhost:5173', credentials: true } })
+app.set('io', io)
+const activeCalls = new Map()
+
+app.disable('x-powered-by')
+app.use(cors({ origin: 'http://localhost:5173', credentials: true }))
+app.use(express.json({ limit: '6mb' }))
+app.use((error, _req, res, next) => {
+  if (error?.type === 'entity.too.large') return res.status(413).json({ message: 'Profile image is too large. Choose an image under 3 MB.' })
+  return next(error)
+})
+
+app.get('/', (_req, res) => {
+  res.json({ name: 'Hushnest API', message: 'API is running. Welcome!' })
+})
+
+app.use('/api/health', healthRouter)
+app.use('/api/auth', authRouter)
+app.use('/api/users', usersRouter)
+app.use('/api/messages', messagesRouter)
+app.use('/api/chats', chatsRouter)
+
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.path}` })
+})
+
+async function startServer() {
+  if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('<')) {
+    console.error('MongoDB connection failed: set MONGODB_URI in server/.env.')
+    process.exit(1)
+  }
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.includes('replace-this')) {
+    console.error('Server configuration failed: set JWT_SECRET in server/.env.')
+    process.exit(1)
+  }
+
+  try {
+    await mongoose.connect(process.env.MONGODB_URI)
+    console.log('Connected to MongoDB.')
+    const cleanupExpiredAssets = () => processExpiredAssets().catch((error) => console.error('Expired media cleanup worker failed:', error.message))
+    cleanupExpiredAssets()
+    setInterval(cleanupExpiredAssets, 15_000)
+
+    io.use((socket, next) => {
+      try {
+        const token = getCookie(socket.handshake.headers.cookie, 'connectx_token')
+        if (!token) throw new Error('Missing session')
+        socket.userId = verifySession(token)
+        next()
+      } catch {
+        next(new Error('Authentication required'))
+      }
+    })
+
+    async function recordCallActivity(call, reason, endedBy) {
+      const durationSeconds = call.startedAt
+        ? Math.max(0, Math.floor((Date.now() - call.startedAt.getTime()) / 1000))
+        : 0
+      const duration = durationSeconds
+        ? `${String(Math.floor(durationSeconds / 60)).padStart(2, '0')}:${String(durationSeconds % 60).padStart(2, '0')}`
+        : ''
+      const eventContent = reason === 'no-answer'
+        ? 'Audio call · no answer'
+        : reason === 'declined'
+          ? 'Declined audio call'
+          : reason === 'cancelled'
+            ? 'Cancelled audio call'
+            : reason === 'ended'
+              ? `Audio call · ${duration || 'ended'}`
+              : `Audio call ended${duration ? ` · ${duration}` : ''}`
+      const sender = endedBy || call.callerId
+      const recipient = sender === call.callerId ? call.recipientId : call.callerId
+      const message = await Message.create({
+        connectionRequest: call.connectionId,
+        sender,
+        recipient,
+        content: eventContent,
+        type: 'system',
+        systemEvent: 'call',
+        deliveredAt: new Date(),
+        readAt: new Date(),
+      })
+      const publicMessage = {
+        id: String(message._id),
+        sender: String(message.sender),
+        content: message.content,
+        type: message.type,
+        systemEvent: message.systemEvent,
+        createdAt: message.createdAt,
+        expiresAt: null,
+      }
+      const event = { connectionId: call.connectionId, message: publicMessage }
+      io.to(`conversation:${call.connectionId}`)
+        .to(`user:${call.callerId}`)
+        .to(`user:${call.recipientId}`)
+        .emit('message:new', event)
+    }
+
+    function finishCall(call, reason, endedBy) {
+      if (activeCalls.get(call.id) !== call) return
+      clearTimeout(call.timeout)
+      activeCalls.delete(call.id)
+      const event = { callId: call.id, reason }
+      io.to(`user:${call.callerId}`).emit('call:ended', event)
+      io.to(`user:${call.recipientId}`).emit('call:ended', event)
+      void recordCallActivity(call, reason, endedBy).catch((error) => {
+        console.error('Audio call history save failed:', error.message)
+      })
+    }
+
+    app.set('endCallsForConnection', (connectionId) => {
+      for (const call of activeCalls.values()) {
+        if (call.connectionId === String(connectionId)) finishCall(call, 'blocked')
+      }
+    })
+
+    io.on('connection', (socket) => {
+      socket.join(`user:${socket.userId}`)
+
+      const isOnline = (userId) => io.sockets.adapter.rooms.get(`user:${userId}`)?.size > 0
+      const broadcastPresence = (userId, online) => {
+        for (const client of io.sockets.sockets.values()) {
+          if (client.data.presenceUserIds?.has(String(userId))) client.emit('presence:update', { userId: String(userId), online })
+        }
+      }
+      broadcastPresence(socket.userId, true)
+
+      socket.on('call:start', async ({ connectionId } = {}, callback = () => {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (!connection) return callback({ ok: false, message: 'You cannot call this contact.' })
+          const recipientId = String(otherUserId(connection, socket.userId))
+          if (await usersAreBlocked(socket.userId, recipientId)) return callback({ ok: false, message: 'Calls are unavailable for this connection.' })
+          if (!isOnline(recipientId)) return callback({ ok: false, message: 'This contact is offline.' })
+          if ([...activeCalls.values()].some((call) => call.callerId === String(socket.userId) || call.recipientId === String(socket.userId) || call.callerId === recipientId || call.recipientId === recipientId)) {
+            return callback({ ok: false, message: 'You or this contact is already on a call.' })
+          }
+
+          const call = {
+            id: randomUUID(),
+            connectionId: String(connection._id),
+            callerId: String(socket.userId),
+            recipientId,
+            status: 'ringing',
+            timeout: null,
+          }
+          activeCalls.set(call.id, call)
+          call.timeout = setTimeout(() => finishCall(call, 'no-answer'), 45_000)
+          io.to(`user:${recipientId}`).emit('call:incoming', {
+            callId: call.id,
+            connectionId: call.connectionId,
+            callerId: call.callerId,
+          })
+          return callback({ ok: true, callId: call.id })
+        } catch (error) {
+          console.error('Audio call start failed:', error.message)
+          return callback({ ok: false, message: 'Could not start this call.' })
+        }
+      })
+
+      socket.on('call:accept', async ({ callId } = {}, callback = () => {}) => {
+        const call = activeCalls.get(callId)
+        if (!call || call.recipientId !== String(socket.userId) || call.status !== 'ringing') {
+          return callback({ ok: false, message: 'This call is no longer available.' })
+        }
+        call.status = 'accepting'
+        try {
+          if (await usersAreBlocked(call.callerId, call.recipientId)) {
+            finishCall(call, 'blocked')
+            return callback({ ok: false, message: 'Calls are unavailable for this connection.' })
+          }
+          if (activeCalls.get(call.id) !== call || call.status !== 'accepting') {
+            return callback({ ok: false, message: 'This call is no longer available.' })
+          }
+          clearTimeout(call.timeout)
+          call.status = 'active'
+          call.startedAt = new Date()
+          io.to(`user:${call.callerId}`).emit('call:accepted', { callId: call.id })
+          return callback({ ok: true })
+        } catch (error) {
+          console.error('Audio call accept failed:', error.message)
+          finishCall(call, 'failed')
+          return callback({ ok: false, message: 'Could not accept this call.' })
+        }
+      })
+
+      socket.on('call:signal', async ({ callId, type, payload } = {}, callback = () => {}) => {
+        const call = activeCalls.get(callId)
+        const userId = String(socket.userId)
+        if (!call || call.status !== 'active' || ![call.callerId, call.recipientId].includes(userId)) {
+          return callback({ ok: false, message: 'This call is no longer available.' })
+        }
+        if (!['offer', 'answer', 'candidate'].includes(type) || !payload || typeof payload !== 'object') {
+          return callback({ ok: false, message: 'Invalid call signal.' })
+        }
+        try {
+          if (JSON.stringify(payload).length > 16_000) return callback({ ok: false, message: 'Call signal is too large.' })
+          if (await usersAreBlocked(call.callerId, call.recipientId)) {
+            finishCall(call, 'blocked')
+            return callback({ ok: false, message: 'Calls are unavailable for this connection.' })
+          }
+          if (activeCalls.get(call.id) !== call || call.status !== 'active') {
+            return callback({ ok: false, message: 'This call is no longer available.' })
+          }
+          const otherUserId = userId === call.callerId ? call.recipientId : call.callerId
+          io.to(`user:${otherUserId}`).emit('call:signal', { callId: call.id, type, payload })
+          return callback({ ok: true })
+        } catch (error) {
+          console.error('Audio call signaling failed:', error.message)
+          return callback({ ok: false, message: 'Could not relay call audio.' })
+        }
+      })
+
+      socket.on('call:finish', ({ callId, reason } = {}, callback = () => {}) => {
+        const call = activeCalls.get(callId)
+        const userId = String(socket.userId)
+        if (!call || ![call.callerId, call.recipientId].includes(userId)) {
+          return callback({ ok: false, message: 'This call is no longer available.' })
+        }
+        const endReason = call.status === 'ringing'
+          ? (userId === call.recipientId ? 'declined' : 'cancelled')
+          : 'ended'
+        finishCall(call, reason === 'blocked' ? 'blocked' : endReason, userId)
+        return callback({ ok: true })
+      })
+
+      const subscribeToPresence = async (connectionIds, callback = () => {}) => {
+        try {
+          const ids = Array.isArray(connectionIds) ? connectionIds.slice(0, 200) : []
+          const requests = await ConnectionRequest.find({
+            _id: { $in: ids }, status: 'accepted', $or: [{ sender: socket.userId }, { recipient: socket.userId }],
+          }).select('sender recipient')
+          const visibleUsers = await Promise.all(requests.map(async (request) => {
+            const userId = otherUserId(request, socket.userId)
+            const blockStatus = await getBlockStatus(socket.userId, userId)
+            return blockStatus.blockedBySecond ? null : String(userId)
+          }))
+          const userIds = visibleUsers.filter(Boolean)
+          socket.data.presenceUserIds = new Set(userIds)
+          callback({ ok: true, users: userIds.map((userId) => ({ userId, online: isOnline(userId) })) })
+        } catch {
+          callback({ ok: false })
+        }
+      }
+
+      socket.on('presence:subscribe', ({ connectionIds } = {}, callback = () => {}) => {
+        subscribeToPresence(connectionIds, callback)
+      })
+
+      socket.on('conversation:join', async ({ connectionId }, callback = () => {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (!connection) return callback({ ok: false, message: 'You cannot access this conversation.' })
+          socket.join(`conversation:${connection._id}`)
+          return callback({ ok: true })
+        } catch {
+          return callback({ ok: false, message: 'Could not open this conversation.' })
+        }
+      })
+
+      socket.on('message:send', async ({ connectionId, content, replyTo: replyId }, callback = () => {}) => {
+        const text = typeof content === 'string' ? content.trim() : ''
+        if (!text || text.length > 1000) return callback({ ok: false, message: 'Messages must be 1 to 1000 characters.' })
+
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (!connection) return callback({ ok: false, message: 'You cannot send messages in this conversation.' })
+          const recipient = otherUserId(connection, socket.userId)
+          const blockStatus = await getBlockStatus(socket.userId, recipient)
+          if (blockStatus.blockedByFirst) return callback({ ok: false, code: 'BLOCKED_BY_YOU', message: 'You cannot send messages in this conversation.' })
+          let replyTo = undefined
+          if (replyId) {
+            const original = await Message.findOne({ _id: replyId, connectionRequest: connection._id, deletedFor: { $ne: socket.userId }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).select('sender content type deletedForEveryone')
+            if (original) replyTo = { messageId: original._id, senderId: original.sender, snippet: original.deletedForEveryone ? 'This message was deleted' : (original.content || (original.type === 'audio' ? 'Voice message' : `${original.type || 'message'} attachment`)), type: original.type }
+          }
+          const links = await extractLinks(text)
+          const message = await Message.create({
+            connectionRequest: connection._id,
+            sender: socket.userId,
+            recipient,
+            content: text,
+            type: links.length ? 'link' : 'text',
+            links,
+            replyTo,
+            hiddenFromRecipient: blockStatus.blockedBySecond,
+            expiresAt: connection.disappearAfterSeconds ? new Date(Date.now() + connection.disappearAfterSeconds * 1000) : null,
+          })
+          const publicMessage = { id: String(message._id), sender: String(message.sender), content: message.content, type: message.type, attachment: message.attachment?.url ? message.attachment : null, attachments: message.attachments, links: message.links, replyTo: message.replyTo?.messageId ? { messageId: String(message.replyTo.messageId), senderId: String(message.replyTo.senderId), snippet: message.replyTo.snippet, type: message.replyTo.type } : null, reactions: [], createdAt: message.createdAt, expiresAt: message.expiresAt, deliveredAt: message.deliveredAt, readAt: message.readAt }
+          const event = { connectionId: String(connection._id), message: publicMessage }
+          if (blockStatus.blockedBySecond) {
+            io.to(`user:${message.sender}`).emit('message:new', event)
+          } else {
+            io.to(`conversation:${connection._id}`).emit('message:new', event)
+            io.to(`user:${message.recipient}`).emit('message:new', event)
+          }
+          return callback({ ok: true })
+        } catch (error) {
+          console.error('Socket message failed:', error.message)
+          return callback({ ok: false, message: 'Could not send your message.' })
+        }
+      })
+
+      socket.on('typing:update', async ({ connectionId, isTyping } = {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: Boolean(isTyping) })
+        } catch {}
+      })
+
+      socket.on('typing:start', async ({ connectionId } = {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: true })
+        } catch {}
+      })
+
+      socket.on('typing:stop', async ({ connectionId } = {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: false })
+        } catch {}
+      })
+
+      socket.on('message:delivered', async ({ messageId } = {}) => {
+        try {
+          const pendingMessage = await Message.findOne({ _id: messageId, recipient: socket.userId, deliveredAt: null, type: { $ne: 'system' }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).select('_id sender')
+          if (!pendingMessage) return
+          const blockStatus = await getBlockStatus(socket.userId, pendingMessage.sender)
+          if (blockStatus.blockedByFirst) return
+          const message = await Message.findOneAndUpdate(
+            { _id: pendingMessage._id, recipient: socket.userId, deliveredAt: null, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] },
+            { deliveredAt: new Date() },
+            { new: true },
+          )
+          if (message) io.to(`user:${message.sender}`).emit('message:status', { messageId: String(message._id), deliveredAt: message.deliveredAt, readAt: message.readAt })
+        } catch {}
+      })
+
+      socket.on('message:react', async ({ messageId, emoji } = {}, callback = () => {}) => {
+        if (typeof emoji !== 'string' || !/^[\p{Extended_Pictographic}\uFE0F\u200D]{1,12}$/u.test(emoji)) return callback({ ok: false, message: 'Choose a valid emoji.' })
+        try {
+          const message = await Message.findById(messageId)
+          if (!message || (message.expiresAt && message.expiresAt <= new Date())) return callback({ ok: false, message: 'Message not found.' })
+          if (message.deletedForEveryone) return callback({ ok: false, message: 'Deleted messages cannot receive reactions.' })
+          const connection = await getAcceptedConnection(socket.userId, message.connectionRequest)
+          if (!connection) return callback({ ok: false, message: 'You cannot react to this message.' })
+          if (await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId))) return callback({ ok: false, message: 'You cannot react to this message.' })
+          const index = message.reactions.findIndex((reaction) => String(reaction.user) === String(socket.userId))
+          if (index >= 0 && message.reactions[index].emoji === emoji) message.reactions.splice(index, 1)
+          else if (index >= 0) message.reactions[index].emoji = emoji
+          else message.reactions.push({ user: socket.userId, emoji })
+          await message.save()
+          const event = { connectionId: String(connection._id), messageId: String(message._id), reactions: message.reactions.map((reaction) => ({ userId: String(reaction.user), emoji: reaction.emoji })) }
+          io.to(`conversation:${connection._id}`).emit('message:reaction-updated', event)
+          io.to(`user:${message.recipient}`).emit('message:reaction-updated', event)
+          io.to(`user:${message.sender}`).emit('message:reaction-updated', event)
+          callback({ ok: true })
+        } catch { callback({ ok: false, message: 'Could not update reaction.' }) }
+      })
+
+      socket.on('conversation:read', async ({ connectionId } = {}, callback = () => {}) => {
+        try {
+          const connection = await getAcceptedConnection(socket.userId, connectionId)
+          if (!connection) return callback({ ok: false })
+          if (await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId))) return callback({ ok: false })
+          const messages = await Message.find({ connectionRequest: connection._id, recipient: socket.userId, readAt: null, type: { $ne: 'system' }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).select('_id sender deliveredAt')
+          if (!messages.length) return callback({ ok: true })
+          const now = new Date()
+          await Message.updateMany({ _id: { $in: messages.map((message) => message._id) } }, { $set: { deliveredAt: now, readAt: now } })
+          for (const message of messages) io.to(`user:${message.sender}`).emit('message:status', { messageId: String(message._id), deliveredAt: now, readAt: now })
+          return callback({ ok: true })
+        } catch (error) {
+          console.error('Mark conversation read failed:', error.message)
+          return callback({ ok: false })
+        }
+      })
+
+      socket.on('disconnect', () => {
+        setTimeout(async () => {
+          if (isOnline(socket.userId)) return
+          for (const call of activeCalls.values()) {
+            if (call.callerId === String(socket.userId) || call.recipientId === String(socket.userId)) finishCall(call, 'disconnected', String(socket.userId))
+          }
+          const lastSeen = new Date()
+          await User.findByIdAndUpdate(socket.userId, { lastSeen }).catch(() => {})
+          broadcastPresence(socket.userId, false)
+        }, 3000)
+      })
+    })
+
+    httpServer.listen(PORT, () => {
+      console.log(`Hushnest API running at http://localhost:${PORT}`)
+    })
+  } catch (error) {
+    console.error('MongoDB connection failed:', error.message)
+    process.exit(1)
+  }
+}
+
+startServer()

@@ -1,0 +1,265 @@
+.audio-call-backdrop {
+  position: fixed;
+  z-index: 120;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+.audio-call-dialog {
+  position: relative;
+  display: flex;
+  width: min(100%, 390px);
+  min-height: 470px;
+  flex-direction: column;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 30px;
+  padding: 44px 28px 24px;
+  color: var(--tx);
+  background:
+    radial-gradient(ellipse at 50% 20%, color-mix(in srgb, var(--ac) 18%, transparent), transparent 58%),
+    var(--pan);
+  box-shadow: 0 28px 100px color-mix(in srgb, var(--bg) 65%, transparent);
+}
+
+.audio-call-dialog audio {
+  display: none;
+}
+
+.audio-call-avatar-wrap {
+  position: relative;
+  display: grid;
+  width: 124px;
+  height: 124px;
+  flex: 0 0 124px;
+  place-items: center;
+  margin: 4px 0 22px;
+  border: 1px solid color-mix(in srgb, var(--ac) 30%, var(--line));
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ac) 8%, var(--pan));
+}
+
+.audio-call-avatar-wrap::before,
+.audio-call-avatar-wrap::after {
+  position: absolute;
+  inset: -9px;
+  border: 1px solid color-mix(in srgb, var(--ac) 28%, transparent);
+  border-radius: 50%;
+  content: '';
+  opacity: 0;
+}
+
+.audio-call-avatar-wrap.is-connected::before {
+  animation: audio-call-pulse 2.4s ease-out infinite;
+}
+
+.audio-call-avatar-wrap.is-connected::after {
+  animation: audio-call-pulse 2.4s ease-out 1.2s infinite;
+}
+
+.audio-call-avatar {
+  display: grid;
+  width: 104px;
+  height: 104px;
+  place-items: center;
+  overflow: hidden;
+  border: 4px solid var(--pan);
+  border-radius: 50%;
+  color: var(--on);
+  background: var(--ac);
+  font-size: 32px;
+  font-weight: 800;
+  box-shadow: 0 8px 30px color-mix(in srgb, var(--ac) 22%, transparent);
+}
+
+.audio-call-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.audio-call-peer {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 22px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audio-call-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin-top: 9px;
+  color: var(--mut);
+  font-size: 13px;
+}
+
+.audio-call-status.is-connected {
+  color: var(--ac);
+}
+
+.audio-call-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.audio-call-duration {
+  margin-top: 8px;
+  color: var(--tx);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .08em;
+}
+
+.audio-call-muted-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--line));
+  border-radius: 999px;
+  padding: 6px 10px;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, var(--pan));
+  font-size: 11px;
+}
+
+.audio-call-wave {
+  display: flex;
+  height: 26px;
+  align-items: center;
+  gap: 4px;
+  margin-top: 14px;
+  color: var(--ac);
+}
+
+.audio-call-wave i {
+  width: 3px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: audio-call-wave 850ms ease-in-out infinite alternate;
+}
+
+.audio-call-wave i:nth-child(2),
+.audio-call-wave i:nth-child(6) { animation-delay: 120ms; }
+.audio-call-wave i:nth-child(3),
+.audio-call-wave i:nth-child(5) { animation-delay: 240ms; }
+.audio-call-wave i:nth-child(4) { animation-delay: 360ms; }
+
+.audio-call-actions {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  gap: 22px;
+  margin-top: auto;
+  padding-top: 30px;
+}
+
+.audio-call-actions button {
+  display: inline-flex;
+  min-width: 72px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  color: var(--tx);
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.audio-call-control svg,
+.audio-call-actions .audio-call-end svg {
+  box-sizing: content-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  padding: 15px;
+  background: color-mix(in srgb, var(--ac) 14%, var(--inp));
+}
+
+.audio-call-actions button:hover svg {
+  background: color-mix(in srgb, var(--ac) 25%, var(--inp));
+}
+
+.audio-call-actions .audio-call-control.is-muted svg {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, var(--inp));
+}
+
+.audio-call-actions .audio-call-accept,
+.audio-call-actions .audio-call-end {
+  color: var(--mut);
+}
+
+.audio-call-actions .audio-call-accept svg,
+.audio-call-actions .audio-call-end svg {
+  box-sizing: content-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  padding: 15px;
+}
+
+.audio-call-actions .audio-call-accept svg {
+  color: #fff;
+  background: #16a34a;
+}
+
+.audio-call-actions .audio-call-end svg {
+  color: #fff;
+  background: #dc3545;
+}
+
+.audio-call-caption {
+  margin: 22px 0 0;
+  color: var(--mut);
+  font-size: 11px;
+}
+
+@keyframes audio-call-pulse {
+  0% { transform: scale(.88); opacity: .65; }
+  100% { transform: scale(1.2); opacity: 0; }
+}
+
+@keyframes audio-call-wave {
+  to { transform: scaleY(2.4); }
+}
+
+@media (max-width: 480px) {
+  .audio-call-backdrop {
+    padding: 12px;
+  }
+
+  .audio-call-dialog {
+    min-height: min(470px, calc(100dvh - 24px));
+    justify-content: center;
+    padding: 32px 22px 20px;
+  }
+
+  .audio-call-actions {
+    margin-top: auto;
+    padding-top: 22px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audio-call-avatar-wrap::before,
+  .audio-call-avatar-wrap::after,
+  .audio-call-wave i {
+    animation: none;
+  }
+}

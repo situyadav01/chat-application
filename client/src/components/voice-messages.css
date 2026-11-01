@@ -1,0 +1,145 @@
+.voice-record-button {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  min-width: 40px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  color: var(--mut);
+  background: var(--pan);
+  cursor: pointer;
+}
+
+.voice-record-button:hover:not(:disabled) {
+  color: var(--ac);
+  background: var(--acs);
+}
+
+.voice-record-button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.voice-recording-bar,
+.media-ready {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.voice-recording-bar {
+  min-height: 48px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  color: var(--tx);
+  background: var(--pan);
+  font-size: 13px;
+}
+
+.voice-recording-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: #d65050;
+  animation: voice-recording-pulse 1.2s ease-in-out infinite;
+}
+
+.voice-recording-bar time {
+  margin-left: auto;
+  color: var(--mut);
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-recording-bar button,
+.media-ready button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  color: var(--mut);
+  background: transparent;
+  cursor: pointer;
+}
+
+.voice-recording-bar button:hover,
+.media-ready button:hover {
+  color: var(--ac);
+}
+
+.media-ready:has(.voice-preview-player) {
+  flex-wrap: wrap;
+}
+
+.voice-media-ready {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--pan);
+}
+
+.voice-media-ready > span {
+  color: var(--tx);
+  font-size: 13px;
+}
+
+.voice-send-button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  color: #fff;
+  background: var(--ac);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.voice-send-button:disabled {
+  cursor: wait;
+  opacity: .7;
+}
+
+.voice-preview-player {
+  width: min(280px, 100%);
+  height: 36px;
+}
+
+.message-audio {
+  display: block;
+  width: min(300px, 100%);
+  height: 42px;
+  margin: 4px 0;
+}
+
+.voice-message-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mut);
+  font-size: 12px;
+}
+
+@keyframes voice-recording-pulse {
+  50% { opacity: .35; transform: scale(.8); }
+}
+
+@media (max-width: 540px) {
+  .voice-recording-bar {
+    gap: 7px;
+    padding: 8px;
+    font-size: 12px;
+  }
+
+  .voice-preview-player {
+    order: 2;
+    width: 100%;
+  }
+
+  .voice-send-button {
+    order: 3;
+    flex: 1;
+  }
+}
