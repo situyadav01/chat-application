@@ -5,6 +5,7 @@ const messageSchema = new mongoose.Schema(
     connectionRequest: { type: mongoose.Schema.Types.ObjectId, ref: 'ConnectionRequest', required: true },
     sender: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     recipient: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    clientMessageId: { type: String, maxlength: 96 },
     content: { type: String, default: '', trim: true, maxlength: 1000 },
     type: { type: String, enum: ['text', 'image', 'video', 'audio', 'doc', 'link', 'system'], default: 'text' },
     systemEvent: { type: String, enum: ['call', null], default: null },
@@ -33,6 +34,7 @@ const messageSchema = new mongoose.Schema(
     deletedForEveryone: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
     deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    editedAt: { type: Date, default: null },
     hiddenFromRecipient: { type: Boolean, default: false },
     expiresAt: { type: Date, default: null },
     deliveredAt: { type: Date, default: null },
@@ -45,6 +47,7 @@ messageSchema.index({ connectionRequest: 1, createdAt: 1 })
 messageSchema.index({ connectionRequest: 1, type: 1, createdAt: -1, _id: -1 })
 messageSchema.index({ connectionRequest: 1, deletedFor: 1, createdAt: -1 })
 messageSchema.index({ connectionRequest: 1, expiresAt: 1, createdAt: -1 })
+messageSchema.index({ sender: 1, clientMessageId: 1 }, { unique: true, sparse: true })
 messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
 
 export default mongoose.model('Message', messageSchema)

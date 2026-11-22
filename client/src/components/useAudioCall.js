@@ -159,7 +159,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
       attemptId,
       role: 'outgoing',
       status: 'requesting',
-      peerName: connection.user.name,
+      peerName: connection.user.nickname || connection.user.name,
       peerAvatar: connection.user.avatarUrl || '',
     })
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -265,7 +265,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
         callId,
         connectionId,
         peerId: callerId,
-        peerName: connection?.user.name || 'Hushnest contact',
+        peerName: connection?.user.nickname || connection?.user.name || 'Hushnest contact',
         peerAvatar: connection?.user.avatarUrl || '',
         role: 'incoming',
         status: 'ringing',

@@ -11,6 +11,27 @@ const idPattern = /^\d{6}$/
 
 router.use(requireAuth)
 
+router.get('/blocked', async (req, res) => {
+  try {
+    const user = await User.findById(req.userId)
+      .select('blockedUsers')
+      .populate('blockedUsers', 'name connectXId about avatarUrl')
+    if (!user) return res.status(401).json({ message: 'Your session is no longer valid.' })
+    return res.json({
+      contacts: user.blockedUsers.map((contact) => ({
+        id: String(contact._id),
+        name: contact.name,
+        connectXId: contact.connectXId,
+        about: contact.about || '',
+        avatarUrl: contact.avatarUrl || '',
+      })),
+    })
+  } catch (error) {
+    console.error('Blocked contacts failed:', error.message)
+    return res.status(500).json({ message: 'Could not load blocked contacts.' })
+  }
+})
+
 router.post('/:userId/block', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.userId) || String(req.params.userId) === String(req.userId)) return res.status(400).json({ message: 'Choose another user.' })
   try {
@@ -146,10 +167,13 @@ router.post('/connection-requests', async (req, res) => {
   }
 
   try {
-    const recipient = await User.findOne({ connectXId }).select('_id name connectXId')
+    const recipient = await User.findOne({ connectXId }).select('_id name connectXId privacy.req')
     if (!recipient) return res.status(404).json({ message: 'No user was found with that ID.' })
     if (recipient._id.equals(req.userId)) {
       return res.status(400).json({ message: 'You cannot send a request to yourself.' })
+    }
+    if (recipient.privacy?.req === false) {
+      return res.status(403).json({ message: 'This person is not accepting friend requests.' })
     }
     const blockStatus = await getBlockStatus(req.userId, recipient._id)
     if (blockStatus.blockedByFirst || blockStatus.blockedBySecond) {
@@ -253,11 +277,101 @@ router.delete('/connection-requests/:requestId', async (req, res) => {
   }
 })
 
+router.patch('/connections/:connectionId/nickname', async (req, res) => {
+  const rawNickname = req.body?.nickname
+  if (!mongoose.isValidObjectId(req.params.connectionId) || typeof rawNickname !== 'string') {
+    return res.status(400).json({ message: 'Enter a valid contact name.' })
+  }
+  const nickname = rawNickname.trim()
+  if (nickname.length > 40 || /[\u0000-\u001f\u007f]/u.test(nickname)) {
+    return res.status(400).json({ message: 'Contact names must be 40 characters or fewer and cannot contain control characters.' })
+  }
+
+  try {
+    const connection = await ConnectionRequest.findOne({
+      _id: req.params.connectionId,
+      status: 'accepted',
+      $or: [{ sender: req.userId }, { recipient: req.userId }],
+    }).select('nicknames')
+    if (!connection) return res.status(404).json({ message: 'Accepted chat not found.' })
+
+    const nicknameIndex = connection.nicknames.findIndex((entry) => entry.userId.equals(req.userId))
+    if (!nickname) {
+      if (nicknameIndex !== -1) connection.nicknames.splice(nicknameIndex, 1)
+    } else if (nicknameIndex === -1) {
+      connection.nicknames.push({ userId: req.userId, nickname })
+    } else {
+      connection.nicknames[nicknameIndex].nickname = nickname
+    }
+    await connection.save()
+
+    const savedNickname = nickname || null
+    req.app.get('io')?.to(`user:${req.userId}`).emit('chat:nickname-updated', {
+      chatId: String(connection._id),
+      nickname: savedNickname,
+    })
+    return res.json({ nickname: savedNickname })
+  } catch (error) {
+    console.error('Contact nickname update failed:', error.message)
+    return res.status(500).json({ message: 'Could not save this contact name.' })
+  }
+})
+
+router.delete('/connections/:connectionId/chat', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.connectionId)) return res.status(400).json({ message: 'Invalid chat.' })
+  try {
+    const connection = await ConnectionRequest.findOne({
+      _id: req.params.connectionId,
+      status: 'accepted',
+      $or: [{ sender: req.userId }, { recipient: req.userId }],
+    }).select('_id')
+    if (!connection) return res.status(404).json({ message: 'Chat not found.' })
+    await Promise.all([
+      Message.updateMany({ connectionRequest: connection._id }, { $addToSet: { deletedFor: req.userId } }),
+      ConnectionRequest.updateOne({ _id: connection._id }, { $addToSet: { hiddenBy: req.userId } }),
+    ])
+    req.app.get('io')?.to(`user:${req.userId}`).emit('chat:deleted-for-me', { chatId: String(connection._id) })
+    return res.json({ chatId: String(connection._id) })
+  } catch (error) {
+    console.error('Chat delete failed:', error.message)
+    return res.status(500).json({ message: 'Could not delete this chat. Try again.' })
+  }
+})
+
+router.patch('/connections/:connectionId/pin', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.connectionId)) return res.status(400).json({ message: 'Invalid chat.' })
+  try {
+    const connection = await ConnectionRequest.findOne({ _id: req.params.connectionId, status: 'accepted', $or: [{ sender: req.userId }, { recipient: req.userId }] }).select('pinnedBy')
+    if (!connection) return res.status(404).json({ message: 'Chat not found.' })
+    const pinned = connection.pinnedBy.some((id) => id.equals(req.userId))
+    await ConnectionRequest.updateOne({ _id: connection._id }, pinned ? { $pull: { pinnedBy: req.userId } } : { $addToSet: { pinnedBy: req.userId } })
+    return res.json({ pinned: !pinned })
+  } catch (error) {
+    console.error('Chat pin failed:', error.message)
+    return res.status(500).json({ message: 'Could not update this chat. Try again.' })
+  }
+})
+
+router.patch('/connections/:connectionId/archive', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.connectionId)) return res.status(400).json({ message: 'Invalid chat.' })
+  try {
+    const connection = await ConnectionRequest.findOne({ _id: req.params.connectionId, status: 'accepted', $or: [{ sender: req.userId }, { recipient: req.userId }] }).select('_id')
+    if (!connection) return res.status(404).json({ message: 'Chat not found.' })
+    await ConnectionRequest.updateOne({ _id: connection._id }, { $addToSet: { archivedBy: req.userId } })
+    return res.json({ archived: true })
+  } catch (error) {
+    console.error('Chat archive failed:', error.message)
+    return res.status(500).json({ message: 'Could not archive this chat. Try again.' })
+  }
+})
+
 router.get('/connections', async (req, res) => {
   try {
     const currentUser = await User.findById(req.userId).select('mutedConnections blockedUsers privacy')
     const requests = await ConnectionRequest.find({
       status: 'accepted',
+      hiddenBy: { $ne: req.userId },
+      archivedBy: { $ne: req.userId },
       $or: [{ sender: req.userId }, { recipient: req.userId }],
     }).populate('sender recipient', 'name connectXId about avatarUrl theme createdAt lastSeen blockedUsers privacy')
 
@@ -282,6 +396,7 @@ router.get('/connections', async (req, res) => {
       const peer = request.sender._id.equals(req.userId) ? request.recipient : request.sender
       const peerBlockedMe = (peer.blockedUsers || []).some((blockedUserId) => blockedUserId.equals(req.userId))
       const publicPeer = peer.toObject()
+      publicPeer.nickname = request.nicknames.find((entry) => entry.userId.equals(req.userId))?.nickname || null
       delete publicPeer.blockedUsers
       delete publicPeer.privacy
       if (peerBlockedMe) {
@@ -299,6 +414,7 @@ router.get('/connections', async (req, res) => {
         mutedUntil: mute?.until || null,
         blocked: blockedByMe,
         blockedByMe,
+        pinned: request.pinnedBy.some((id) => id.equals(req.userId)),
         disappearAfterSeconds: request.disappearAfterSeconds || 0,
         lastMessage: latest ? {
           content: latest.deletedForEveryone ? 'This message was deleted' : latest.content,
@@ -310,7 +426,7 @@ router.get('/connections', async (req, res) => {
         } : null,
         unreadCount: unreadByConnection.get(id) || 0,
       }
-    }).sort((a, b) => new Date(b.lastMessage?.createdAt || 0) - new Date(a.lastMessage?.createdAt || 0))
+    }).sort((a, b) => Number(b.pinned) - Number(a.pinned) || new Date(b.lastMessage?.createdAt || 0) - new Date(a.lastMessage?.createdAt || 0))
     return res.json({ connections })
   } catch (error) {
     console.error('Connections failed:', error.message)

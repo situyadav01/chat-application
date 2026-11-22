@@ -63,7 +63,15 @@ hushnest/
 ## Important
 Account signup, profile editing, and password login are implemented. You can log in with your six-digit Hushnest ID or email; after choosing and saving a unique username in your profile, you can also log in with that username.
 Do not put real passwords, API keys, or database credentials in frontend files.
-Next steps: complete production hardening, testing, and deployment configuration.
+
+## Production configuration and security
+Set `CLIENT_ORIGINS` in `server/.env` to the exact HTTPS origin(s) serving the frontend, separated by commas. The default allows only `http://localhost:5173` for development; do not use `*` with credentialed requests. Keep the frontend and API on the same site so the secure, `SameSite=Lax` session cookie works reliably.
+
+Logging out revokes all active sessions for that account, including other devices. Link cards show the URL's domain; the server does not fetch linked pages to generate previews.
+
+**Hushnest does not currently provide end-to-end encryption.** Message text and uploaded media are not encrypted with keys held exclusively by chat participants, so the server and configured media provider can access them. Existing and new conversation history should not be represented as E2EE-protected.
+
+Before deploying, configure HTTPS, `MONGODB_URI`, a strong random `JWT_SECRET`, Cloudinary credentials for media, and `CLIENT_ORIGINS`. Verify both frontend and backend builds/health checks and test signup, login/logout, messages, media, calls, and privacy settings in the production environment.
 
 ## Audio calls
 One-to-one audio calls use WebRTC for peer-to-peer media and the authenticated Socket.IO connection for call signaling. Calls require an accepted, unblocked connection, both users online, and microphone permission. Ended and missed calls appear in the conversation with their duration when connected. In production, serve the app over HTTPS so browsers can grant microphone access. The client includes a public STUN server; networks that block direct peer connections may also require a TURN service.

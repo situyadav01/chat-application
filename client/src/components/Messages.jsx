@@ -1,14 +1,22 @@
-import { BellOff, Check, CheckCheck, ImagePlus, MessageCircle, Mic, MicOff, Phone, PhoneOff, Send, Smile, Square, Trash2, Volume2, X } from 'lucide-react'
+import { ArrowLeft, BellOff, Check, CheckCheck, ChevronLeft, CircleAlert, ImagePlus, Info, LoaderCircle, MessageCircle, Mic, MicOff, MoreVertical, Palette, Phone, PhoneOff, Search, Send, Smile, Square, Timer, Trash2, Volume2, X } from 'lucide-react'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
 import FriendProfile from './FriendProfile.jsx'
 import useAudioCall from './useAudioCall.js'
 import { showBrowserNotification } from '../utils/notifications.js'
+import { queuedMessagesFor, removeQueuedMessage, saveQueuedMessage, updateQueuedMessage } from '../utils/outbox.js'
+import { chatThemeVariables } from '../chatThemes.js'
+import { chatThemes } from '../chatThemes.js'
 import './audio-call.css'
 import './voice-messages.css'
 
 const MAX_VOICE_SECONDS = 120
 const MAX_VOICE_BYTES = 10 * 1024 * 1024
+const CONVERSATION_CACHE_TTL_MS = 30_000
+
+function createLocalMessageId() {
+  return `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+}
 
 function formatCallDuration(milliseconds) {
   const totalSeconds = Math.floor(milliseconds / 1000)
@@ -18,11 +26,14 @@ function formatCallDuration(milliseconds) {
   return [hours, minutes, seconds].map((value) => String(value).padStart(2, '0')).join(':')
 }
 
-export default function Messages({ currentUser, connections, selectedConnection, onSelect, onActivity }) {
+export default function Messages({ currentUser, colorMode, onUserUpdate, connections, selectedConnection, onSelect, onActivity, onPresenceChange }) {
   const selected = selectedConnection
   const selectedId = selected?.id
+  const contactName = selected?.user.nickname || selected?.user.name || ''
   const [messages, setMessages] = useState([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [nextMessageCursor, setNextMessageCursor] = useState(null)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [draft, setDraft] = useState('')
   const [notice, setNotice] = useState('')
   const [onlineUsers, setOnlineUsers] = useState({})
@@ -42,9 +53,16 @@ export default function Messages({ currentUser, connections, selectedConnection,
   const [replyingTo, setReplyingTo] = useState(null)
   const [swiping, setSwiping] = useState(null)
   const [chatSettings, setChatSettings] = useState({ muted: false, mutedUntil: null, blockedByMe: false, disappearAfterSeconds: 0 })
+  const [chatMenuOpen, setChatMenuOpen] = useState(false)
+  const [chatMenuSection, setChatMenuSection] = useState('')
+  const [messageSearch, setMessageSearch] = useState('')
+  const [savingChatTheme, setSavingChatTheme] = useState(false)
   const [socket, setSocket] = useState(null)
   const socketRef = useRef(null)
   const selectedRef = useRef(null)
+  const messagesConnectionRef = useRef(null)
+  const conversationCacheRef = useRef(new Map())
+  const loadedConversationsRef = useRef(new Set())
   const connectionsRef = useRef(connections)
   const typingTimer = useRef(null)
   const remoteTypingTimer = useRef(null)
@@ -52,15 +70,41 @@ export default function Messages({ currentUser, connections, selectedConnection,
   const swipeRef = useRef(null)
   const recorderRef = useRef(null)
   const mediaStreamRef = useRef(null)
+  const localMediaUrlsRef = useRef(new Map())
   const recordingChunksRef = useRef([])
   const recordingTimerRef = useRef(null)
   const recordingStartedAtRef = useRef(0)
   const discardRecordingRef = useRef(false)
   const mountedRef = useRef(true)
+  const retryingMessageIdsRef = useRef(new Set())
   const audioCall = useAudioCall({ socket, connections, onNotice: setNotice })
   const [callClock, setCallClock] = useState(Date.now())
 
   useEffect(() => { selectedRef.current = selected }, [selected])
+  useEffect(() => { onPresenceChange?.(onlineUsers) }, [onlineUsers, onPresenceChange])
+  useEffect(() => {
+    if (!chatMenuOpen) return undefined
+
+    const closeMenuWhenClickingOutside = (event) => {
+      if (event.target instanceof Element && !event.target.closest('.chat-actions')) {
+        setChatMenuOpen(false)
+        setChatMenuSection('')
+      }
+    }
+    const closeMenuWithEscape = (event) => {
+      if (event.key === 'Escape') {
+        setChatMenuOpen(false)
+        setChatMenuSection('')
+      }
+    }
+
+    document.addEventListener('pointerdown', closeMenuWhenClickingOutside)
+    document.addEventListener('keydown', closeMenuWithEscape)
+    return () => {
+      document.removeEventListener('pointerdown', closeMenuWhenClickingOutside)
+      document.removeEventListener('keydown', closeMenuWithEscape)
+    }
+  }, [chatMenuOpen])
   useEffect(() => {
     if (!audioCall.call?.connectedAt || !['connected', 'reconnecting'].includes(audioCall.call.status)) return undefined
     const timer = window.setInterval(() => setCallClock(Date.now()), 1000)
@@ -82,6 +126,8 @@ export default function Messages({ currentUser, connections, selectedConnection,
       clearInterval(recordingTimerRef.current)
       if (recorderRef.current?.state === 'recording') recorderRef.current.stop()
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop())
+      localMediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+      localMediaUrlsRef.current.clear()
     }
   }, [])
   useEffect(() => {
@@ -100,13 +146,23 @@ export default function Messages({ currentUser, connections, selectedConnection,
   }
 
   useEffect(() => {
-    const socket = io({ withCredentials: true })
+    const socket = io({
+      withCredentials: true,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1_000,
+      reconnectionDelayMax: 10_000,
+      randomizationFactor: 0.5,
+      timeout: 20_000,
+    })
     socketRef.current = socket
     setSocket(socket)
     socket.on('connect', () => {
       setNotice('')
       subscribeToPresence(socket)
       if (selectedRef.current) socket.emit('conversation:join', { connectionId: selectedRef.current.id })
+      retryQueuedMessages(socket)
+      void syncSelectedConversation()
     })
     socket.on('presence:refresh', () => {
       subscribeToPresence(socket)
@@ -125,13 +181,16 @@ export default function Messages({ currentUser, connections, selectedConnection,
       if (chatId === selectedRef.current?.id) setChatSettings((settings) => ({ ...settings, blockedByMe }))
       onActivity?.()
     })
-    socket.on('message:new', ({ connectionId, message }) => {
+    socket.on('chat:nickname-updated', ({ chatId }) => {
+      if (chatId === selectedRef.current?.id) onActivity?.()
+    })
+    socket.on('message:new', ({ connectionId, message, clientMessageId }) => {
       if (message.expiresAt && new Date(message.expiresAt).getTime() <= Date.now()) return
       const incoming = String(message.sender) !== String(currentUser.id)
       const connection = connectionsRef.current.find((item) => String(item.id) === String(connectionId))
       const visibleInCurrentChat = connectionId === selectedRef.current?.id && !document.hidden
       if (incoming && message.type !== 'system' && !visibleInCurrentChat && !connection?.muted) {
-        const senderName = connection?.user.name || 'New message'
+        const senderName = connection?.user.nickname || connection?.user.name || 'New message'
         const body = message.content
           || (message.type === 'image' ? '📷 Photo' : message.type === 'video' ? '🎬 Video' : message.type === 'audio' ? '🎙 Voice message' : message.type === 'doc' ? '📎 Document' : 'New message')
         showBrowserNotification(senderName, { body: body.slice(0, 140), tag: `message-${connectionId}` })
@@ -139,7 +198,20 @@ export default function Messages({ currentUser, connections, selectedConnection,
       if (connectionId === selectedRef.current?.id && (message.attachments?.length || message.links?.length || ['image', 'video', 'doc', 'link'].includes(message.type))) {
         setSharedRevision((revision) => revision + 1)
       }
+      if (!incoming && clientMessageId) {
+        replacePendingMessage(clientMessageId, message, connectionId)
+        onActivity?.()
+        return
+      }
       if (connectionId !== selectedRef.current?.id) {
+        const cached = conversationCacheRef.current.get(String(connectionId))
+        if (cached && !cached.messages.some((item) => item.id === message.id)) {
+          conversationCacheRef.current.set(String(connectionId), {
+            ...cached,
+            messages: [...cached.messages, message],
+            loadedAt: Date.now(),
+          })
+        }
         onActivity?.()
         return
       }
@@ -149,7 +221,23 @@ export default function Messages({ currentUser, connections, selectedConnection,
         socket.emit('conversation:read', { connectionId }, (result) => { if (result?.ok) onActivity?.() })
       } else onActivity?.()
     })
-    socket.on('message:status', ({ messageId, deliveredAt, readAt }) => setMessages((items) => items.map((message) => message.id === messageId ? { ...message, deliveredAt, readAt } : message)))
+    socket.on('message:status', ({ messageId, deliveredAt, readAt }) => {
+      for (const [connectionId, cached] of conversationCacheRef.current) {
+        if (cached.messages.some((message) => message.id === messageId)) {
+          conversationCacheRef.current.set(connectionId, {
+            ...cached,
+            messages: cached.messages.map((message) => message.id === messageId ? { ...message, deliveredAt, readAt } : message),
+          })
+        }
+      }
+      setMessages((items) => items.map((message) => message.id === messageId ? { ...message, deliveredAt, readAt } : message))
+    })
+    socket.on('message:edited', ({ chatId, messageId, content, links, editedAt }) => {
+      if (chatId === selectedRef.current?.id) {
+        setMessages((items) => items.map((message) => message.id === messageId ? { ...message, content, links, editedAt } : message))
+      }
+      onActivity?.()
+    })
     socket.on('message:reaction-updated', ({ connectionId, messageId, reactions }) => {
       if (connectionId === selectedRef.current?.id) setMessages((items) => items.map((message) => message.id === messageId ? { ...message, reactions } : message))
     })
@@ -181,7 +269,11 @@ export default function Messages({ currentUser, connections, selectedConnection,
       setOnlineUsers((users) => ({ ...users, [userId]: online }))
       onActivity?.()
     })
-    socket.on('profile:update', () => onActivity?.())
+    socket.on('profile:update', ({ userId, privacy } = {}) => {
+      if (privacy?.online === false) setOnlineUsers((users) => ({ ...users, [userId]: false }))
+      if (privacy?.online === true) subscribeToPresence(socket)
+      onActivity?.()
+    })
     socket.on('connection:request', ({ senderName }) => {
       onActivity?.()
       showBrowserNotification('New chat request', { body: `${senderName || 'Someone'} wants to connect with you.`, tag: 'connection-requests' })
@@ -201,12 +293,18 @@ export default function Messages({ currentUser, connections, selectedConnection,
       const connection = connectionsRef.current.find((item) => String(item.id) === String(connectionId))
       if (connection?.muted) return
       const caller = connection && String(connection.user._id || connection.user.id) === String(callerId)
-        ? connection.user.name
+        ? connection.user.nickname || connection.user.name
         : 'Someone'
       showBrowserNotification(`Incoming call · ${caller}`, { body: 'Tap to return to Hushnest and answer.', tag: `call-${callId}` })
     })
     socket.on('connect_error', () => setNotice('Live messages are unavailable. Check the server.'))
     return () => { clearTimeout(typingTimer.current); clearTimeout(remoteTypingTimer.current); socket.disconnect() }
+  }, [currentUser.id])
+
+  useEffect(() => {
+    const retry = () => retryQueuedMessages()
+    window.addEventListener('online', retry)
+    return () => window.removeEventListener('online', retry)
   }, [currentUser.id])
 
   useEffect(() => {
@@ -242,6 +340,15 @@ export default function Messages({ currentUser, connections, selectedConnection,
   }, [connections])
 
   useEffect(() => {
+    if (!selectedId || messagesConnectionRef.current !== selectedId || !loadedConversationsRef.current.has(selectedId)) return
+    conversationCacheRef.current.set(selectedId, {
+      messages,
+      deleteWindowMs,
+      loadedAt: Date.now(),
+    })
+  }, [messages, deleteWindowMs, selectedId])
+
+  useEffect(() => {
     if (recorderRef.current?.state === 'recording') {
       discardRecordingRef.current = true
       recorderRef.current.stop()
@@ -249,19 +356,50 @@ export default function Messages({ currentUser, connections, selectedConnection,
     }
     setMedia(null)
     setVoiceSeconds(0)
-    if (!selectedId) return
+    if (!selectedId) {
+      messagesConnectionRef.current = null
+      setMessages([])
+      setNextMessageCursor(null)
+      setHistoryLoading(false)
+      return
+    }
     const controller = new AbortController()
     let active = true
-    setMessages([])
-    setHistoryLoading(true)
+    const cached = conversationCacheRef.current.get(selectedId)
+    messagesConnectionRef.current = selectedId
+    if (cached) {
+      setMessages(cached.messages)
+      setDeleteWindowMs(cached.deleteWindowMs)
+    } else {
+      setMessages([])
+    }
+    const cacheIsFresh = cached && Date.now() - cached.loadedAt < CONVERSATION_CACHE_TTL_MS
+    setHistoryLoading(!cached)
     setNotice('')
     setIsTyping(false)
+    if (cacheIsFresh) {
+      socketRef.current?.emit('conversation:join', { connectionId: selectedId }, (result) => {
+        if (result && !result.ok) setNotice(result.message)
+        else socketRef.current?.emit('conversation:read', { connectionId: selectedId }, (readResult) => {
+          if (readResult?.ok) onActivity?.()
+        })
+      })
+      return () => { active = false; controller.abort() }
+    }
     fetch(`/api/messages/${selectedId}`, { credentials: 'include', signal: controller.signal })
       .then((response) => response.ok ? response.json() : Promise.reject(new Error('Could not load this conversation.')))
       .then((data) => {
         if (!active) return
         setDeleteWindowMs(data.deleteForEveryoneWindowMs || 60 * 60 * 1000)
-        setMessages(data.messages)
+        setNextMessageCursor(data.nextCursor || null)
+        const queued = queuedMessagesFor(currentUser.id, selectedId)
+        setMessages([...data.messages, ...queued.filter((queuedMessage) => !data.messages.some((message) => message.id === queuedMessage.id))])
+        loadedConversationsRef.current.add(selectedId)
+        conversationCacheRef.current.set(selectedId, {
+          messages: data.messages,
+          deleteWindowMs: data.deleteForEveryoneWindowMs || 60 * 60 * 1000,
+          loadedAt: Date.now(),
+        })
         socketRef.current?.emit('conversation:read', { connectionId: selectedId }, (result) => { if (result?.ok) onActivity?.() })
       })
       .catch((error) => {
@@ -282,17 +420,174 @@ export default function Messages({ currentUser, connections, selectedConnection,
     typingTimer.current = setTimeout(() => socketRef.current?.emit('typing:stop', { connectionId: selected.id }), 1500)
   }
 
+  async function updateChatTheme(chatTheme) {
+    if (savingChatTheme || chatTheme === (currentUser.chatTheme || 'sage')) return
+    localStorage.setItem(`hushnest-chat-theme:${currentUser.id}`, chatTheme)
+    onUserUpdate?.({ ...currentUser, chatTheme })
+    setSavingChatTheme(true)
+    try {
+      const response = await fetch('/api/auth/me', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ ...currentUser, chatTheme }) })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.message || 'Could not save chat theme.')
+      onUserUpdate?.(data.user)
+    } catch {
+      setNotice('Chat theme saved on this device and will sync when you are online.')
+    } finally {
+      setSavingChatTheme(false)
+    }
+  }
+
+  async function muteChat(duration) {
+    if (!selected) return
+    try {
+      const response = await fetch(`/api/chats/${selected.id}/mute`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ duration }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.message)
+      setChatSettings((settings) => ({ ...settings, muted: true, mutedUntil: data.mutedUntil }))
+      setChatMenuSection('')
+      setNotice('Notifications muted.')
+    } catch (error) { setNotice(error.message || 'Could not mute this chat.') }
+  }
+
+  async function setDisappearingMessages(seconds) {
+    if (!selected) return
+    try {
+      const response = await fetch(`/api/users/connections/${selected.id}/disappearing`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ seconds }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.message)
+      setChatSettings((settings) => ({ ...settings, disappearAfterSeconds: data.disappearAfterSeconds }))
+      setChatMenuSection('')
+      setNotice(data.disappearAfterSeconds ? 'Disappearing messages updated.' : 'Disappearing messages turned off.')
+    } catch (error) { setNotice(error.message || 'Could not update disappearing messages.') }
+  }
+
+  async function loadOlderMessages() {
+    if (!selectedId || !nextMessageCursor || loadingOlder) return
+    setLoadingOlder(true)
+    try {
+      const response = await fetch(`/api/messages/${selectedId}?before=${encodeURIComponent(nextMessageCursor)}`, { credentials: 'include' })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.message || 'Could not load older messages.')
+      setMessages((items) => [...data.messages.filter((message) => !items.some((item) => item.id === message.id)), ...items])
+      setNextMessageCursor(data.nextCursor || null)
+    } catch (error) {
+      setNotice(error.message || 'Could not load older messages.')
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
+
+  function replacePendingMessage(localId, message, connectionId) {
+    const objectUrl = localMediaUrlsRef.current.get(localId)
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl)
+      localMediaUrlsRef.current.delete(localId)
+    }
+    if (selectedRef.current?.id !== connectionId) return
+    setMessages((items) => {
+      if (items.some((item) => item.id === message.id)) return items.filter((item) => item.id !== localId)
+      if (items.some((item) => item.id === localId)) {
+        return items.map((item) => item.id === localId ? message : item)
+      }
+      return [...items, message]
+    })
+  }
+
+  function failPendingMessage(localId) {
+    setMessages((items) => items.map((item) => item.id === localId ? { ...item, localStatus: 'failed' } : item))
+  }
+
+  async function syncSelectedConversation() {
+    const connectionId = selectedRef.current?.id
+    if (!connectionId) return
+    try {
+      const response = await fetch(`/api/messages/${connectionId}`, { credentials: 'include' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (selectedRef.current?.id !== connectionId) return
+      setMessages((items) => {
+        const pending = items.filter((item) => String(item.id).startsWith('local-'))
+        const merged = [...data.messages]
+        pending.forEach((item) => { if (!merged.some((message) => message.id === item.id)) merged.push(item) })
+        return merged
+      })
+      conversationCacheRef.current.set(connectionId, { messages: data.messages, deleteWindowMs: data.deleteForEveryoneWindowMs || 60 * 60 * 1000, loadedAt: Date.now() })
+    } catch {
+      // The reconnect loop will try again; the current UI keeps its cached messages.
+    }
+  }
+
+  function sendQueuedMessage(queued, activeSocket = socketRef.current) {
+    if (!activeSocket?.connected || retryingMessageIdsRef.current.has(queued.id)) return
+    retryingMessageIdsRef.current.add(queued.id)
+    updateQueuedMessage(queued.id, { localStatus: 'sending', attempts: (queued.attempts || 0) + 1 })
+    setMessages((items) => items.map((item) => item.id === queued.id ? { ...item, localStatus: 'sending' } : item))
+    activeSocket.timeout(15_000).emit('message:send', {
+      connectionId: queued.connectionId,
+      content: queued.content,
+      replyTo: queued.replyTo?.messageId,
+      clientMessageId: queued.id,
+    }, (error, result) => {
+      retryingMessageIdsRef.current.delete(queued.id)
+      if (error || !result?.ok) {
+        updateQueuedMessage(queued.id, { localStatus: 'failed' })
+        failPendingMessage(queued.id)
+        return
+      }
+      removeQueuedMessage(queued.id)
+      if (result.message) replacePendingMessage(queued.id, result.message, queued.connectionId)
+    })
+  }
+
+  function retryQueuedMessages(activeSocket = socketRef.current) {
+    if (!activeSocket?.connected) return
+    queuedMessagesFor(currentUser.id).forEach((queued) => sendQueuedMessage(queued, activeSocket))
+  }
+
+  function retryMessage(localId) {
+    const queued = queuedMessagesFor(currentUser.id).find((item) => item.id === localId)
+    if (queued) sendQueuedMessage(queued)
+  }
+
   function sendMessage(event) {
     event.preventDefault()
     const content = draft.trim()
     if (!content || !selected) return
-    socketRef.current?.emit('message:send', { connectionId: selected.id, content, replyTo: replyingTo?.id }, (result) => {
-      if (!result?.ok) setNotice(result?.message || 'Could not send your message.')
-    })
-    clearTimeout(typingTimer.current)
-    socketRef.current?.emit('typing:stop', { connectionId: selected.id })
+    const connectionId = selected.id
+    const localId = createLocalMessageId()
+    const replyTo = replyingTo ? {
+      messageId: replyingTo.id,
+      senderId: String(replyingTo.sender),
+      snippet: replyingTo.deletedForEveryone ? 'This message was deleted' : (replyingTo.content || `${replyingTo.type || 'Media'} attachment`),
+      type: replyingTo.type,
+    } : null
+    const queued = {
+      id: localId,
+      userId: String(currentUser.id),
+      connectionId: String(connectionId),
+      sender: String(currentUser.id),
+      content,
+      type: 'text',
+      replyTo,
+      reactions: [],
+      createdAt: new Date().toISOString(),
+      localStatus: 'sending',
+      attempts: 0,
+    }
+    saveQueuedMessage(queued)
+    setMessages((items) => [...items, queued])
     setDraft('')
     setReplyingTo(null)
+    clearTimeout(typingTimer.current)
+    socketRef.current?.emit('typing:stop', { connectionId })
+    const socket = socketRef.current
+    if (!socket?.connected) {
+      updateQueuedMessage(localId, { localStatus: 'queued' })
+      setMessages((items) => items.map((item) => item.id === localId ? { ...item, localStatus: 'queued' } : item))
+      setNotice('Message queued. It will send when you are back online.')
+      return
+    }
+    sendQueuedMessage(queued, socket)
   }
 
   function addEmoji(emoji) { setDraft((text) => `${text}${emoji}`); setEmojiOpen(false) }
@@ -383,14 +678,47 @@ export default function Messages({ currentUser, connections, selectedConnection,
   }
   async function sendMedia() {
     if (!media || !selected || uploading) return
-    setUploading(true); setNotice('')
-    const form = new FormData(); form.append('file', media); form.append('content', draft.trim())
+    const file = media
+    const connection = selected
+    const content = draft.trim()
+    const localId = createLocalMessageId()
+    const type = file.type.startsWith('image/') ? 'image' : file.type.startsWith('video/') ? 'video' : file.type.startsWith('audio/') ? 'audio' : 'doc'
+    const objectUrl = ['image', 'video', 'audio'].includes(type) ? URL.createObjectURL(file) : ''
+    if (objectUrl) localMediaUrlsRef.current.set(localId, objectUrl)
+    setMessages((items) => [...items, {
+      id: localId,
+      sender: String(currentUser.id),
+      content,
+      type,
+      attachment: objectUrl ? { url: objectUrl, kind: type, fileName: file.name, mimeType: file.type, bytes: file.size } : null,
+      attachments: [],
+      reactions: [],
+      createdAt: new Date().toISOString(),
+      localStatus: 'sending',
+    }])
+    setMedia(null)
+    setDraft('')
+    setReplyingTo(null)
+    setUploading(true)
+    setNotice('')
+    const form = new FormData()
+    form.append('file', file)
+    form.append('content', content)
+    form.append('clientMessageId', localId)
+    socketRef.current?.emit('typing:stop', { connectionId: connection.id })
     try {
-      const response = await fetch(`/api/messages/${selected.id}/attachments`, { method: 'POST', credentials: 'include', body: form })
+      const response = await fetch(`/api/messages/${connection.id}/attachments`, { method: 'POST', credentials: 'include', body: form })
       const data = await response.json()
-      if (!response.ok) return setNotice(data.message || 'Could not send media.')
-      setMedia(null); setDraft(''); socketRef.current?.emit('typing:stop', { connectionId: selected.id })
-    } catch { setNotice('Could not upload media. Check your connection.') } finally { setUploading(false) }
+      if (!response.ok) {
+        failPendingMessage(localId)
+        setNotice(data.message || 'Could not send media.')
+        return
+      }
+      replacePendingMessage(localId, data.message, connection.id)
+    } catch {
+      failPendingMessage(localId)
+      setNotice('Could not upload media. Check your connection.')
+    } finally { setUploading(false) }
   }
   function react(messageId, emoji) {
     const previous = messages.find((message) => message.id === messageId)?.reactions || []
@@ -403,6 +731,29 @@ export default function Messages({ currentUser, connections, selectedConnection,
       if (!result?.ok) { setMessages((items) => items.map((message) => message.id === messageId ? { ...message, reactions: previous } : message)); setNotice(result?.message || 'Could not update reaction.') }
     })
     setReactionFor(null)
+  }
+
+  async function editMessage(message) {
+    if (!selected || String(message.sender) !== String(currentUser.id) || message.type !== 'text' || message.deletedForEveryone) return
+    const content = window.prompt('Edit message', message.content)
+    if (content === null) return
+    const nextContent = content.trim()
+    if (!nextContent) return setNotice('A message cannot be empty.')
+    if (nextContent === message.content) return
+    const previous = message
+    const editedAt = new Date().toISOString()
+    setMessages((items) => items.map((item) => item.id === message.id ? { ...item, content: nextContent, editedAt } : item))
+    setReactionFor(null)
+    try {
+      const response = await fetch(`/api/messages/${message.id}`, { method: 'PATCH', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: nextContent }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.message)
+      setMessages((items) => items.map((item) => item.id === message.id ? { ...item, ...data.message } : item))
+      onActivity?.()
+    } catch (error) {
+      setMessages((items) => items.map((item) => item.id === message.id ? previous : item))
+      setNotice(error.message || 'Could not edit message.')
+    }
   }
 
   async function deleteMessage(scope) {
@@ -590,6 +941,10 @@ export default function Messages({ currentUser, connections, selectedConnection,
   }, [messages])
 
   function status(message) {
+    if (message.localStatus === 'sending') return <LoaderCircle size={13} className="receipt message-sending" aria-label="Sending" />
+    if (message.localStatus === 'failed') return message.userId
+      ? <button type="button" className="receipt message-failed" aria-label="Retry sending message" title="Retry sending message" onClick={() => retryMessage(message.id)}><CircleAlert size={13} /></button>
+      : <CircleAlert size={13} className="receipt message-failed" aria-label="Not sent" />
     if (message.readAt) return <CheckCheck size={13} className="receipt read" aria-label="Read" />
     if (message.deliveredAt) return <CheckCheck size={13} className="receipt" aria-label="Delivered" />
     return <Check size={13} className="receipt" aria-label="Sent" />
@@ -624,41 +979,49 @@ export default function Messages({ currentUser, connections, selectedConnection,
   const initials = (name) => name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase()
   const contactAvatar = (person) => {
     const colors = { nebula: ['#7c5cff', '#f472b6'], sunset: ['#f97316', '#f43f5e'], ocean: ['#0ea5e9', '#6366f1'], forest: ['#10b981', '#06b6d4'], candy: ['#ec4899', '#a855f7'], mono: ['#475569', '#94a3b8'] }[person.theme] || ['#7c5cff', '#f472b6']
-    return person.avatarUrl ? <img className="chat-avatar" src={person.avatarUrl} alt="" /> : <span className="chat-avatar" style={{ background: `linear-gradient(135deg, ${colors[0]}, ${colors[1]})` }}>{initials(person.name)}</span>
+    return person.avatarUrl ? <img className="chat-avatar" src={person.avatarUrl} alt="" /> : <span className="chat-avatar" style={{ background: `linear-gradient(135deg, ${colors[0]}, ${colors[1]})` }}>{initials(person.nickname || person.name)}</span>
   }
 
+  const visibleMessages = messageSearch.trim()
+    ? messages.filter((message) => `${message.content || ''} ${message.replyTo?.snippet || ''}`.toLocaleLowerCase().includes(messageSearch.trim().toLocaleLowerCase()))
+    : messages
+
   return (
-    <section className="messages-card">
+    <section className="messages-card chat-theme-surface" style={chatThemeVariables(currentUser.chatTheme || localStorage.getItem(`hushnest-chat-theme:${currentUser.id}`) || 'sage', colorMode)}>
       <div className="messages-heading"><MessageCircle size={17} /><strong>Private messages</strong></div>
       {connections.length === 0 ? <p className="empty-copy">Accept a connection request to start a private conversation.</p> : <div className="messages-layout">
         <div className="conversation-panel">{selected ? <>
-          <div className="conversation-title"><button className="contact-open" type="button" onClick={() => setFriendProfileOpen(true)} aria-label={`Open ${selected.user.name}'s profile`}>{contactAvatar(selected.user)}<div><strong>{selected.user.name}</strong><span className="contact-presence">{isTyping ? 'Typing…' : onlineUsers[personId(selected.user)] ? 'Online' : lastSeenLabel(selected.user.lastSeen) || selected.user.about || 'Offline'}</span></div></button><aside className="chat-actions">{!chatSettings.blockedByMe && <button type="button" aria-label={`Start audio call with ${selected.user.name}`} title="Start audio call" disabled={Boolean(audioCall.call)} onClick={() => audioCall.startCall(selected)}><Phone size={18} /></button>}{chatSettings.muted && <span className="chat-setting-icons" title="Notifications muted"><BellOff size={16} /></span>}</aside></div>
+          <div className="conversation-title"><button className="mobile-chat-back" type="button" onClick={() => onSelect(null)} aria-label="Back to profile and chats"><ArrowLeft size={19} /></button><button className="contact-open" type="button" onClick={() => setFriendProfileOpen(true)} aria-label={`Open ${contactName}'s profile`}>{contactAvatar(selected.user)}<div><strong>{contactName}</strong><span className="contact-presence">{isTyping ? 'Typing…' : onlineUsers[personId(selected.user)] ? 'Online' : lastSeenLabel(selected.user.lastSeen) || selected.user.about || 'Offline'}</span></div></button><aside className="chat-actions">{!chatSettings.blockedByMe && <button type="button" aria-label={`Start audio call with ${contactName}`} title="Start audio call" disabled={Boolean(audioCall.call)} onClick={() => audioCall.startCall(selected)}><Phone size={18} /></button>}<button type="button" aria-label="Chat options" aria-expanded={chatMenuOpen} onClick={() => { setChatMenuOpen((open) => !open); setChatMenuSection('') }}><MoreVertical size={18} /></button>{chatSettings.muted && <span className="chat-setting-icons" title="Notifications muted"><BellOff size={16} /></span>}{chatMenuOpen && <div className="chat-options-menu">{!chatMenuSection ? <><button className="chat-option-row" type="button" onClick={() => setChatMenuSection('search')}><Search size={16} /> Search messages</button><button className="chat-option-row" type="button" onClick={() => setChatMenuSection('mute')}><BellOff size={16} /> Mute notifications</button><button className="chat-option-row" type="button" onClick={() => setChatMenuSection('disappearing')}><Timer size={16} /> Disappearing messages</button><button className="chat-option-row" type="button" onClick={() => { setFriendProfileOpen(true); setChatMenuOpen(false) }}><Info size={16} /> Chat info</button><div className="chat-options-title"><Palette size={15} /> Chat theme</div><div className="chat-options-themes">{Object.entries(chatThemes).map(([id, theme]) => { const selectedTheme = (currentUser.chatTheme || 'sage') === id; return <button key={id} type="button" className={selectedTheme ? 'is-selected' : ''} aria-pressed={selectedTheme} disabled={savingChatTheme} onClick={() => updateChatTheme(id)}><span style={{ background: theme.light.bg }}><i style={{ background: theme.light.in }} /><b style={{ background: theme.light.out }} /></span>{theme.name}{selectedTheme && <Check size={13} />}</button> })}</div></> : <div className="chat-options-section"><button className="chat-options-back" type="button" onClick={() => setChatMenuSection('')}><ChevronLeft size={16} /> Back</button>{chatMenuSection === 'search' && <><label htmlFor="chat-message-search">Search messages</label><div className="chat-options-search"><Search size={15} /><input id="chat-message-search" autoFocus value={messageSearch} onChange={(event) => setMessageSearch(event.target.value)} placeholder="Search this chat" />{messageSearch && <button type="button" aria-label="Clear search" onClick={() => setMessageSearch('')}><X size={14} /></button>}</div><p>Searches messages currently loaded in this chat.</p></>}{chatMenuSection === 'mute' && <><strong>Mute notifications</strong><div className="chat-options-choices">{[['8h', '8 hours'], ['1w', '1 week'], ['always', 'Always']].map(([value, label]) => <button key={value} type="button" onClick={() => muteChat(value)}>{label}</button>)}{chatSettings.muted && <button type="button" onClick={() => { unmuteChat(); setChatMenuSection('') }}>Unmute</button>}</div></>}{chatMenuSection === 'disappearing' && <><strong>Disappearing messages</strong><div className="chat-options-choices">{[[0, 'Off'], [86400, '24 hours'], [604800, '7 days'], [7776000, '90 days']].map(([seconds, label]) => <button key={seconds} type="button" className={chatSettings.disappearAfterSeconds === seconds ? 'is-selected' : ''} onClick={() => setDisappearingMessages(seconds)}>{label}</button>)}</div></>}</div>}</div>}</aside></div>
           {chatSettings.muted && <div className="muted-banner"><BellOff size={15} /><span>{chatSettings.mutedUntil ? `Notifications muted until ${mutedUntilLabel(chatSettings.mutedUntil)}` : 'Notifications muted'}</span><button type="button" onClick={unmuteChat}>Unmute</button></div>}
           <div className="message-history" ref={historyRef}>
+            {nextMessageCursor && <button className="load-older-messages" type="button" onClick={loadOlderMessages} disabled={loadingOlder}>{loadingOlder ? 'Loading…' : 'Load older messages'}</button>}
             {historyLoading ? <p className="empty-copy" role="status">Loading conversation…</p> : messages.length === 0 && <p className="empty-copy">No messages yet. Say hello.</p>}
-            {messages.map((message, index) => <Fragment key={message.id}>
-              {index === 0 || messageDay(messages[index - 1].createdAt) !== messageDay(message.createdAt) ? <div className="date-divider"><span>{messageDay(message.createdAt)}</span></div> : null}
+            {!historyLoading && messageSearch.trim() && visibleMessages.length === 0 && <p className="empty-copy">No messages match “{messageSearch}”.</p>}
+            {visibleMessages.map((message, index) => <Fragment key={message.id}>
+              {index === 0 || messageDay(visibleMessages[index - 1].createdAt) !== messageDay(message.createdAt) ? <div className="date-divider"><span>{messageDay(message.createdAt)}</span></div> : null}
               <div className={`message-wrap${message.type === 'system' ? ' system-message-wrap' : ''}`}>
                 <div id={`message-${message.id}`} tabIndex={message.type === 'system' ? -1 : 0} onKeyDown={(event) => event.key === 'Delete' && message.type !== 'system' && setDeleteTarget(message)} className={`${String(message.sender) === String(currentUser.id) ? 'message mine' : 'message'}${message.deletedForEveryone ? ' tombstone' : ''}${message.type === 'system' ? ' system-message' : ''}`}>
                   {message.type === 'system'
-                    ? <p>{message.systemEvent === 'call' && <Phone size={13} aria-hidden="true" />} {message.systemEvent === 'call' ? `${String(message.sender) === String(currentUser.id) ? 'You' : selected.user.name} · ${message.content}` : `${String(message.sender) === String(currentUser.id) ? 'You' : selected.user.name} ${message.content}`}</p>
+                    ? <p>{message.systemEvent === 'call' && <Phone size={13} aria-hidden="true" />} {message.systemEvent === 'call' ? `${String(message.sender) === String(currentUser.id) ? 'You' : contactName} · ${message.content}` : `${String(message.sender) === String(currentUser.id) ? 'You' : contactName} ${message.content}`}</p>
                     : message.deletedForEveryone
                       ? <><p>🚫 {String(message.sender) === String(currentUser.id) ? 'You deleted this message' : 'This message was deleted'}</p><time>{messageTime(message.createdAt)}</time></>
-                                  : <>{message.replyTo && <div className="message-quote"><b>{String(message.replyTo.senderId) === String(currentUser.id) ? 'You' : selected.user.name}</b><span>{message.replyTo.deletedForEveryone ? 'This message was deleted' : message.replyTo.snippet}</span></div>}{message.attachment?.kind === 'image' && <img className="message-media" src={message.attachment.url} alt={message.attachment.fileName || 'Shared image'} onClick={() => setPhotoPreview({ name: selected.user.name, avatarUrl: message.attachment.url })} />}{message.attachment?.kind === 'video' && <video className="message-media" controls preload="metadata"><source src={message.attachment.url} type={message.attachment.mimeType} /></video>}{message.attachment?.kind === 'audio' && <audio className="message-audio" controls preload="metadata" src={message.attachment.url}>Your browser does not support audio playback.</audio>}{message.content && <p>{message.content}</p>}{message.type === 'audio' && !message.content && <span className="voice-message-label"><Mic size={14} /> Voice message</span>}<time>{messageTime(message.createdAt)}{String(message.sender) === String(currentUser.id) && <span className="message-status">{status(message)}</span>}</time></>}
+                                  : <>{message.replyTo && <div className="message-quote"><b>{String(message.replyTo.senderId) === String(currentUser.id) ? 'You' : contactName}</b><span>{message.replyTo.deletedForEveryone ? 'This message was deleted' : message.replyTo.snippet}</span></div>}{message.attachment?.kind === 'image' && <img className="message-media" src={message.attachment.url} alt={message.attachment.fileName || 'Shared image'} onClick={() => setPhotoPreview({ name: contactName, avatarUrl: message.attachment.url })} />}{message.attachment?.kind === 'video' && <video className="message-media" controls preload="metadata"><source src={message.attachment.url} type={message.attachment.mimeType} /></video>}{message.attachment?.kind === 'audio' && <audio className="message-audio" controls preload="metadata" src={message.attachment.url}>Your browser does not support audio playback.</audio>}{message.content && <p>{message.content}</p>}{message.type === 'audio' && !message.content && <span className="voice-message-label"><Mic size={14} /> Voice message</span>}<time>{messageTime(message.createdAt)}{String(message.sender) === String(currentUser.id) && <span className="message-status">{status(message)}</span>}</time></>}
                 </div>
+                {message.editedAt && !message.deletedForEveryone && <small className="message-edited">Edited</small>}
                 {message.type !== 'system' && <>
                   <button className="react-open" type="button" onClick={() => message.deletedForEveryone ? setDeleteTarget(message) : setReactionFor(reactionFor === message.id ? null : message.id)} aria-label={message.deletedForEveryone ? 'Delete message' : 'React to message'}>{message.deletedForEveryone ? <Trash2 size={14} /> : '☺'}</button>
                   {reactionFor === message.id && !message.deletedForEveryone && <div className="reaction-picker">{['❤️', '👍', '😂', '😮', '😢', '🙏'].map((emoji) => <button key={emoji} type="button" onClick={() => react(message.id, emoji)}>{emoji}</button>)}<button type="button" className="delete-action" onClick={() => { setReactionFor(null); setDeleteTarget(message) }} aria-label="Delete message"><Trash2 size={14} /></button></div>}
+                  {reactionFor === message.id && !message.deletedForEveryone && String(message.sender) === String(currentUser.id) && message.type === 'text' && <button className="message-edit-action" type="button" onClick={() => editMessage(message)}>Edit</button>}
                   {!message.deletedForEveryone && message.reactions?.length > 0 && <div className="reaction-list">{Object.entries(message.reactions.reduce((all, reaction) => ({ ...all, [reaction.emoji]: (all[reaction.emoji] || 0) + 1 }), {})).map(([emoji, count]) => <button type="button" key={emoji} onClick={() => react(message.id, emoji)}>{emoji} {count}</button>)}</div>}
                 </>}
               </div>
             </Fragment>)}
-            {isTyping && <div className="typing-indicator" role="status" aria-label={`${selected.user.name} is typing`}><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span></div>}
+            {isTyping && <div className="typing-indicator" role="status" aria-label={`${contactName} is typing`}><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span></div>}
           </div>
           {voiceRecording && <div className="voice-recording-bar" role="status"><span className="voice-recording-dot" /><span>Recording voice message</span><time>{`${String(Math.floor(voiceSeconds / 60)).padStart(2, '0')}:${String(voiceSeconds % 60).padStart(2, '0')}`}</time><button type="button" onClick={() => stopVoiceRecording()} aria-label="Stop voice recording"><Square size={15} /> Stop</button><button type="button" onClick={() => stopVoiceRecording(true)} aria-label="Cancel voice recording"><X size={16} /></button></div>}
           {media && <div className={`media-ready${voicePreviewUrl ? ' voice-media-ready' : ''}`}>{media.type.startsWith('audio/') ? <Mic size={15} /> : <ImagePlus size={15} />}<span>{media.type.startsWith('audio/') ? 'Voice message' : media.name}</span>{voicePreviewUrl && <audio className="voice-preview-player" controls preload="metadata" src={voicePreviewUrl}>Your browser does not support audio playback.</audio>}{voicePreviewUrl && <button className="voice-send-button" type="button" onClick={sendMedia} disabled={uploading} aria-label="Send voice message">{uploading ? 'Sending…' : 'Send voice message'}</button>}<button type="button" onClick={() => setMedia(null)} aria-label="Remove selected media"><X size={14} /></button></div>}
-          {replyingTo && <div className="reply-bar"><span><b>{String(replyingTo.sender) === String(currentUser.id) ? 'You' : selected.user.name}</b>{replyingTo.deletedForEveryone ? 'This message was deleted' : (replyingTo.content || `${replyingTo.type || 'Media'} attachment`)}</span><button type="button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply"><X size={15} /></button></div>}
-          {chatSettings.blockedByMe ? <div className="blocked-composer"><span>You blocked this contact</span><button type="button" onClick={unblockContact}>Unblock</button></div> : <form className="message-form" onSubmit={(event) => { event.preventDefault(); media ? sendMedia() : sendMessage(event) }}><label className="media-select" aria-label="Choose a photo or video"><ImagePlus size={18} /><input type="file" accept="image/*,video/*" onChange={selectMedia} /></label><button className="emoji-toggle" type="button" onClick={() => setEmojiOpen(!emojiOpen)} aria-label="Choose emoji"><Smile size={18} /></button>{emojiOpen && <div className="emoji-picker">{['😀','😂','🥰','😍','😭','😎','🤔','😡','🎉','🔥','❤️','👍','👎','🙏','💜','✨','🚀','💯','👏','🤝','😴','🙌','🤗','🥳'].map((emoji) => <button type="button" key={emoji} onClick={() => addEmoji(emoji)}>{emoji}</button>)}</div>}<input value={draft} onChange={updateDraft} maxLength="1000" placeholder={media ? 'Add a caption (optional)' : 'Write a message'} aria-label="Message" />{!media && !voiceRecording && <button className="voice-record-button" type="button" onClick={startVoiceRecording} aria-label="Record voice message" title="Record voice message" disabled={uploading}><Mic size={17} /></button>}<button type="submit" disabled={uploading || voiceRecording || (!media && !draft.trim())} aria-label={voicePreviewUrl ? 'Send voice message' : media ? 'Send media' : 'Send message'}>{uploading ? '…' : <Send size={16} />}</button></form>}
+          {replyingTo && <div className="reply-bar"><span><b>{String(replyingTo.sender) === String(currentUser.id) ? 'You' : contactName}</b>{replyingTo.deletedForEveryone ? 'This message was deleted' : (replyingTo.content || `${replyingTo.type || 'Media'} attachment`)}</span><button type="button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply"><X size={15} /></button></div>}
+          {chatSettings.blockedByMe ? <div className="blocked-composer"><span>You blocked this contact</span><button type="button" onClick={unblockContact}>Unblock</button></div> : <form className="message-form" onSubmit={(event) => { event.preventDefault(); media ? sendMedia() : sendMessage(event) }}><label className="media-select" aria-label="Choose a photo or video"><ImagePlus size={18} /><input type="file" accept="image/*,video/*" onChange={selectMedia} disabled={uploading} /></label><button className="emoji-toggle" type="button" onClick={() => setEmojiOpen(!emojiOpen)} aria-label="Choose emoji"><Smile size={18} /></button>{emojiOpen && <div className="emoji-picker">{['😀','😂','🥰','😍','😭','😎','🤔','😡','🎉','🔥','❤️','👍','👎','🙏','💜','✨','🚀','💯','👏','🤝','😴','🙌','🤗','🥳'].map((emoji) => <button type="button" key={emoji} onClick={() => addEmoji(emoji)}>{emoji}</button>)}</div>}<input value={draft} onChange={updateDraft} maxLength="1000" placeholder={media ? 'Add a caption (optional)' : 'Write a message'} aria-label="Message" />{!voiceRecording && !media && !draft.trim() ? <button className="voice-record-button" type="button" onClick={startVoiceRecording} aria-label="Record voice message" title="Record voice message" disabled={uploading}><Mic size={17} /></button> : !voiceRecording && <button type="submit" disabled={Boolean(media && uploading)} aria-label={media?.type.startsWith('audio/') ? 'Send voice message' : media ? 'Send media' : 'Send message'}><Send size={16} /></button>}</form>}
         </> : <div className="chat-empty"><MessageCircle size={28} /><strong>Select a conversation</strong><span>Choose a chat from the left sidebar to start messaging.</span></div>}</div>
       </div>}
       {notice && <p className="notice notice-error" role="status">{notice}</p>}

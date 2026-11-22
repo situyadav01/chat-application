@@ -35,7 +35,10 @@ export default function AuthCard({ onAuthenticated, initialMode = 'signup' }) {
     const formData = new FormData(form)
     const name = formData.get('name')?.trim()
     const email = isSignup ? formData.get('email').trim() : ''
-    const identifier = isSignup ? '' : formData.get('identifier').trim()
+    const rawIdentifier = isSignup ? '' : formData.get('identifier').trim()
+    // Let people paste or type an ID the way it is commonly displayed: 123 456 or 123-456.
+    const compactId = rawIdentifier.replace(/[\s-]/g, '')
+    const identifier = /^\d{6}$/.test(compactId) ? compactId : rawIdentifier
     const password = formData.get('password')
     const nextErrors = {}
 
@@ -44,7 +47,7 @@ export default function AuthCard({ onAuthenticated, initialMode = 'signup' }) {
     else if (isSignup && !/^\S+@\S+\.\S+$/.test(email)) nextErrors.email = 'Enter a valid email address.'
     if (!isSignup && !identifier) nextErrors.identifier = 'Enter your Hushnest ID, email, or username.'
     if (!password) nextErrors.password = 'Please enter your password.'
-    else if (password.length < 8) nextErrors.password = 'Use at least 8 characters.'
+    else if (isSignup && password.length < 8) nextErrors.password = 'Use at least 8 characters.'
 
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) {
@@ -88,11 +91,11 @@ export default function AuthCard({ onAuthenticated, initialMode = 'signup' }) {
 
   return (
     !user &&
-    <section className="auth-card">
+    <section className={`auth-card ${isSignup ? 'auth-card--signup' : 'auth-card--login'}`}>
       <div className="auth-heading">
-        <div className="eyebrow"><span className="status-dot" /> YOUR PEOPLE, YOUR SPACE</div>
-        <h2>{isSignup ? 'Make room for' : 'Welcome'}<br />{isSignup ? 'better conversations.' : 'your conversations.'}</h2>
-        <p>{isSignup ? 'Create your account and get your own Hushnest ID.' : 'Sign in with your Hushnest ID, email, or username.'}</p>
+        <div className="eyebrow"><span className="status-dot" /> {isSignup ? 'YOUR PEOPLE, YOUR SPACE' : 'SECURE SIGN IN'}</div>
+        <h2>{isSignup ? <>Make room for<br />better conversations.</> : 'Welcome back.'}</h2>
+        <p>{isSignup ? 'Create your account and get your own Hushnest ID.' : 'Sign in with your six-digit Hushnest ID, email, or username.'}</p>
       </div>
 
       <div className="auth-tabs" role="tablist" aria-label="Account type">
@@ -112,10 +115,11 @@ export default function AuthCard({ onAuthenticated, initialMode = 'signup' }) {
           <span>{isSignup ? 'Email address' : 'Hushnest ID, email, or username'}</span>
           <div className={`input-wrap ${errors.email || errors.identifier ? 'input-error' : ''}`}>
             {isSignup ? <Mail size={18} /> : <UserRound size={18} />}
-            <input type={isSignup ? 'email' : 'text'} name={isSignup ? 'email' : 'identifier'} autoComplete={isSignup ? 'email' : 'username'} placeholder={isSignup ? 'you@example.com' : 'e.g. 123456, you@example.com, or @username'} aria-invalid={Boolean(errors.email || errors.identifier)} aria-describedby={errors.email ? 'email-error' : errors.identifier ? 'identifier-error' : undefined} />
+            <input type={isSignup ? 'email' : 'text'} name={isSignup ? 'email' : 'identifier'} autoComplete={isSignup ? 'email' : 'username'} autoCapitalize="none" spellCheck="false" placeholder={isSignup ? 'you@example.com' : 'e.g. 123456, you@example.com, or @username'} aria-invalid={Boolean(errors.email || errors.identifier)} aria-describedby={errors.email ? 'email-error' : errors.identifier ? 'identifier-error' : undefined} />
           </div>
           {errors.email && <small id="email-error" className="field-error">{errors.email}</small>}
           {errors.identifier && <small id="identifier-error" className="field-error">{errors.identifier}</small>}
+          {!isSignup && <small className="field-hint">Your ID is six digits. Spaces or dashes are accepted.</small>}
         </label>
         <label className="field">
           <span>Password</span>

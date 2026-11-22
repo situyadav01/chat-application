@@ -31,6 +31,7 @@ const userSchema = new mongoose.Schema(
       match: /^\d{6}$/,
     },
     lastSeen: { type: Date, default: null },
+    sessionVersion: { type: Number, default: 0, min: 0 },
     blockedUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     mutedConnections: [{ type: mongoose.Schema.Types.ObjectId, ref: 'ConnectionRequest' }],
     about: { type: String, trim: true, maxlength: 160, default: '' },
@@ -38,6 +39,7 @@ const userSchema = new mongoose.Schema(
     username: { type: String, trim: true, lowercase: true, maxlength: 20, default: '' },
     usernameKey: { type: String, select: false },
     theme: { type: String, default: 'nebula' },
+    chatTheme: { type: String, enum: ['sage', 'classic', 'ocean', 'lavender', 'sunset'], default: 'sage' },
     status: { type: String, enum: ['online', 'idle', 'busy', 'hidden'], default: 'online' },
     statusText: { type: String, trim: true, maxlength: 40, default: '' },
     privacy: {

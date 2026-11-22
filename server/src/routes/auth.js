@@ -5,17 +5,20 @@ import User from '../models/User.js'
 import ConnectionRequest from '../models/ConnectionRequest.js'
 import requireAuth from '../middleware/requireAuth.js'
 import { usersAreBlocked } from '../utils/connections.js'
+import { httpRateLimit } from '../middleware/rateLimit.js'
 
 const router = Router()
 const emailPattern = /^\S+@\S+\.\S+$/
 const usernamePattern = /^(?=.{3,20}$)[a-z0-9](?!.*\.\.)[a-z0-9._]*[a-z0-9_]$/
+
+const authRateLimit = httpRateLimit({ name: 'auth', windowMs: 15 * 60_000, max: 20, message: 'Too many sign-in attempts. Please wait before trying again.' })
 
 function createConnectXId() {
   return String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')
 }
 
 function sendSession(res, user) {
-  const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' })
+  const token = jwt.sign({ userId: user._id, sessionVersion: user.sessionVersion ?? 0 }, process.env.JWT_SECRET, { expiresIn: '7d' })
 
   res.cookie('connectx_token', token, {
     httpOnly: true,
@@ -36,13 +39,14 @@ function publicUser(user) {
     createdAt: user.createdAt,
     username: user.username || '',
     theme: user.theme || 'nebula',
+    chatTheme: user.chatTheme || 'sage',
     status: user.status || 'online',
     statusText: user.statusText || '',
     privacy: user.privacy || { online: true, seen: true, read: true, req: true },
   }
 }
 
-router.post('/signup', async (req, res) => {
+router.post('/signup', authRateLimit, async (req, res) => {
   const name = req.body.name?.trim()
   const email = req.body.email?.trim().toLowerCase()
   const password = req.body.password
@@ -82,10 +86,14 @@ router.post('/signup', async (req, res) => {
   }
 })
 
-router.post('/login', async (req, res) => {
-  const identifier = typeof req.body.identifier === 'string'
+router.post('/login', authRateLimit, async (req, res) => {
+  const suppliedIdentifier = typeof req.body.identifier === 'string'
     ? req.body.identifier.trim()
     : typeof req.body.email === 'string' ? req.body.email.trim() : ''
+  // Hushnest IDs are often copied as "123 456" or "123-456". Treat both as
+  // the same six-digit ID without changing email addresses or usernames.
+  const compactId = suppliedIdentifier.replace(/[\s-]/g, '')
+  const identifier = /^\d{6}$/.test(compactId) ? compactId : suppliedIdentifier
   const password = req.body.password
 
   if (!identifier || identifier.length > 254 || typeof password !== 'string') {
@@ -122,7 +130,7 @@ router.post('/login', async (req, res) => {
 })
 
 router.get('/me', requireAuth, async (req, res) => {
-  const user = await User.findById(req.userId).select('name email connectXId about avatarUrl createdAt username theme status statusText privacy')
+  const user = await User.findById(req.userId).select('name email connectXId about avatarUrl createdAt username theme chatTheme status statusText privacy')
   if (!user) return res.status(401).json({ message: 'Your session is no longer valid.' })
   return res.json({ user: publicUser(user) })
 })
@@ -143,6 +151,8 @@ router.patch('/me', requireAuth, async (req, res) => {
     const themes = ['nebula', 'sunset', 'ocean', 'forest', 'candy', 'mono']
     const statuses = ['online', 'idle', 'busy', 'hidden']
     const theme = themes.includes(req.body.theme) ? req.body.theme : 'nebula'
+    const chatThemes = ['sage', 'classic', 'ocean', 'lavender', 'sunset']
+    const chatTheme = chatThemes.includes(req.body.chatTheme) ? req.body.chatTheme : 'sage'
     const status = statuses.includes(req.body.status) ? req.body.status : 'online'
     const statusText = typeof req.body.statusText === 'string' ? req.body.statusText.trim().slice(0, 40) : ''
     const privacyInput = req.body.privacy && typeof req.body.privacy === 'object' ? req.body.privacy : {}
@@ -150,7 +160,7 @@ router.patch('/me', requireAuth, async (req, res) => {
     if (avatarUrl && !/^data:image\/(png|jpe?g|webp|gif);base64,/.test(avatarUrl)) return res.status(400).json({ message: 'Use a valid PNG, JPG, WebP, or GIF image.' })
     if (avatarUrl.length > 4_500_000) return res.status(400).json({ message: 'Profile image is too large. Choose an image under 3 MB.' })
     const profileUpdate = {
-      $set: { name, about, avatarUrl, username, ...(username ? { usernameKey: username } : {}), theme, status, statusText, privacy },
+      $set: { name, about, avatarUrl, username, ...(username ? { usernameKey: username } : {}), theme, chatTheme, status, statusText, privacy },
       ...(username ? {} : { $unset: { usernameKey: 1 } }),
     }
     const user = await User.findByIdAndUpdate(req.userId, profileUpdate, { new: true, runValidators: true })
@@ -160,7 +170,14 @@ router.patch('/me', requireAuth, async (req, res) => {
     for (const connection of connections) {
       const friendId = connection.sender.equals(req.userId) ? connection.recipient : connection.sender
       if (!(await usersAreBlocked(req.userId, friendId))) {
-        io?.to(`user:${friendId}`).emit('profile:update', { userId: String(req.userId) })
+        io?.to(`user:${friendId}`).emit('profile:update', { userId: String(req.userId), privacy: { online: user.privacy.online, seen: user.privacy.seen } })
+      }
+    }
+    if (privacy.online === false) {
+      for (const client of io?.sockets.sockets.values() || []) {
+        if (client.data.presenceUserIds?.delete(String(req.userId))) {
+          client.emit('presence:update', { userId: String(req.userId), online: false })
+        }
       }
     }
     return res.json({ user: publicUser(user) })
@@ -173,9 +190,17 @@ router.patch('/me', requireAuth, async (req, res) => {
   }
 })
 
-router.post('/logout', (_req, res) => {
-  res.clearCookie('connectx_token', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' })
-  return res.json({ message: 'Logged out.' })
+router.post('/logout', requireAuth, async (req, res) => {
+  try {
+    const user = await User.findByIdAndUpdate(req.userId, { $inc: { sessionVersion: 1 } }, { new: true }).select('_id')
+    if (!user) return res.status(401).json({ message: 'Your session is no longer valid.' })
+    req.app.get('io')?.in(`user:${req.userId}`).disconnectSockets(true)
+    res.clearCookie('connectx_token', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' })
+    return res.json({ message: 'Logged out on all devices.' })
+  } catch (error) {
+    console.error('Logout failed:', error.message)
+    return res.status(500).json({ message: 'Could not log out. Please try again.' })
+  }
 })
 
 export default router

@@ -17,19 +17,46 @@ import { getAcceptedConnection, getBlockStatus, otherUserId, usersAreBlocked } f
 import { extractLinks } from './utils/links.js'
 import { processExpiredAssets } from './utils/assetCleanup.js'
 import { randomUUID } from 'node:crypto'
+import { httpRateLimit, socketRateLimit } from './middleware/rateLimit.js'
+import { logError, logInfo } from './utils/logger.js'
 
 dotenv.config()
 
 const app = express()
 const PORT = process.env.PORT || 5000
 const httpServer = createServer(app)
-const io = new Server(httpServer, { cors: { origin: 'http://localhost:5173', credentials: true } })
+const allowedOrigins = (process.env.CLIENT_ORIGINS || 'http://localhost:5173').split(',').map((origin) => origin.trim()).filter(Boolean)
+const invalidOrigins = allowedOrigins.filter((origin) => {
+  try {
+    const url = new URL(origin)
+    return url.origin !== origin
+      || !['http:', 'https:'].includes(url.protocol)
+      || (process.env.NODE_ENV === 'production' && url.protocol !== 'https:')
+  } catch {
+    return true
+  }
+})
+if (!allowedOrigins.length || invalidOrigins.length) {
+  console.error('CORS configuration failed: CLIENT_ORIGINS must contain exact HTTP origins, and production origins must use HTTPS.')
+  process.exit(1)
+}
+const corsOrigin = (origin, callback) => {
+  if (!origin || allowedOrigins.includes(origin)) return callback(null, true)
+  return callback(new Error('Origin is not allowed by CORS'))
+}
+const corsOptions = { origin: corsOrigin, credentials: true }
+const io = new Server(httpServer, { cors: corsOptions })
 app.set('io', io)
 const activeCalls = new Map()
 
 app.disable('x-powered-by')
-app.use(cors({ origin: 'http://localhost:5173', credentials: true }))
+app.use(cors(corsOptions))
+app.use((req, _res, next) => {
+  req.requestId = randomUUID()
+  next()
+})
 app.use(express.json({ limit: '6mb' }))
+app.use('/api', httpRateLimit({ name: 'api', windowMs: 60_000, max: 240 }))
 app.use((error, _req, res, next) => {
   if (error?.type === 'entity.too.large') return res.status(413).json({ message: 'Profile image is too large. Choose an image under 3 MB.' })
   return next(error)
@@ -48,6 +75,11 @@ app.use('/api/chats', chatsRouter)
 app.use((req, res) => {
   res.status(404).json({ error: `Route not found: ${req.method} ${req.path}` })
 })
+app.use((error, req, res, _next) => {
+  logError('http.unhandled_error', error, { requestId: req.requestId, method: req.method, path: req.path })
+  if (res.headersSent) return
+  res.status(error?.status || 500).json({ message: 'An unexpected server error occurred.', requestId: req.requestId })
+})
 
 async function startServer() {
   if (!process.env.MONGODB_URI || process.env.MONGODB_URI.includes('<')) {
@@ -61,16 +93,16 @@ async function startServer() {
 
   try {
     await mongoose.connect(process.env.MONGODB_URI)
-    console.log('Connected to MongoDB.')
+    logInfo('database.connected')
     const cleanupExpiredAssets = () => processExpiredAssets().catch((error) => console.error('Expired media cleanup worker failed:', error.message))
     cleanupExpiredAssets()
     setInterval(cleanupExpiredAssets, 15_000)
 
-    io.use((socket, next) => {
+    io.use(async (socket, next) => {
       try {
         const token = getCookie(socket.handshake.headers.cookie, 'connectx_token')
         if (!token) throw new Error('Missing session')
-        socket.userId = verifySession(token)
+        socket.userId = await verifySession(token)
         next()
       } catch {
         next(new Error('Authentication required'))
@@ -119,6 +151,16 @@ async function startServer() {
         .to(`user:${call.callerId}`)
         .to(`user:${call.recipientId}`)
         .emit('message:new', event)
+    }
+
+    function publicMessage(message) {
+      return {
+        id: String(message._id), sender: String(message.sender), content: message.content, type: message.type,
+        attachment: message.attachment?.url ? message.attachment : null, attachments: message.attachments,
+        links: message.links, replyTo: message.replyTo?.messageId ? { messageId: String(message.replyTo.messageId), senderId: String(message.replyTo.senderId), snippet: message.replyTo.snippet, type: message.replyTo.type } : null,
+        reactions: (message.reactions || []).map((reaction) => ({ user: String(reaction.user), emoji: reaction.emoji })),
+        createdAt: message.createdAt, expiresAt: message.expiresAt, deliveredAt: message.deliveredAt, readAt: message.readAt,
+      }
     }
 
     function finishCall(call, reason, endedBy) {
@@ -255,14 +297,19 @@ async function startServer() {
           const requests = await ConnectionRequest.find({
             _id: { $in: ids }, status: 'accepted', $or: [{ sender: socket.userId }, { recipient: socket.userId }],
           }).select('sender recipient')
+          const peerIds = requests.map((request) => otherUserId(request, socket.userId))
+          const peerUsers = await User.find({ _id: { $in: peerIds } }).select('_id privacy.online')
+          const peerById = new Map(peerUsers.map((user) => [String(user._id), user]))
           const visibleUsers = await Promise.all(requests.map(async (request) => {
             const userId = otherUserId(request, socket.userId)
             const blockStatus = await getBlockStatus(socket.userId, userId)
-            return blockStatus.blockedBySecond ? null : String(userId)
+            if (blockStatus.blockedBySecond) return null
+            const id = String(userId)
+            return { userId: id, online: peerById.get(id)?.privacy?.online !== false && isOnline(id), visible: peerById.get(id)?.privacy?.online !== false }
           }))
-          const userIds = visibleUsers.filter(Boolean)
-          socket.data.presenceUserIds = new Set(userIds)
-          callback({ ok: true, users: userIds.map((userId) => ({ userId, online: isOnline(userId) })) })
+          const users = visibleUsers.filter(Boolean)
+          socket.data.presenceUserIds = new Set(users.filter((user) => user.visible).map((user) => user.userId))
+          callback({ ok: true, users: users.map(({ userId, online }) => ({ userId, online })) })
         } catch {
           callback({ ok: false })
         }
@@ -283,9 +330,14 @@ async function startServer() {
         }
       })
 
-      socket.on('message:send', async ({ connectionId, content, replyTo: replyId }, callback = () => {}) => {
+      socket.on('message:send', async ({ connectionId, content, replyTo: replyId, clientMessageId }, callback = () => {}) => {
+        const rate = socketRateLimit(socket, 'message-send', { windowMs: 60_000, max: 60 })
+        if (!rate.allowed) return callback({ ok: false, code: 'RATE_LIMITED', message: 'You are sending messages too quickly. Please wait a moment.', retryAfterSeconds: rate.retryAfterSeconds })
         const text = typeof content === 'string' ? content.trim() : ''
         if (!text || text.length > 1000) return callback({ ok: false, message: 'Messages must be 1 to 1000 characters.' })
+        const requestMessageId = typeof clientMessageId === 'string' && /^local-[a-z0-9-]{1,90}$/.test(clientMessageId)
+          ? clientMessageId
+          : undefined
 
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
@@ -293,6 +345,10 @@ async function startServer() {
           const recipient = otherUserId(connection, socket.userId)
           const blockStatus = await getBlockStatus(socket.userId, recipient)
           if (blockStatus.blockedByFirst) return callback({ ok: false, code: 'BLOCKED_BY_YOU', message: 'You cannot send messages in this conversation.' })
+          if (requestMessageId) {
+            const existing = await Message.findOne({ sender: socket.userId, clientMessageId: requestMessageId })
+            if (existing) return callback({ ok: true, message: publicMessage(existing), duplicate: true })
+          }
           let replyTo = undefined
           if (replyId) {
             const original = await Message.findOne({ _id: replyId, connectionRequest: connection._id, deletedFor: { $ne: socket.userId }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).select('sender content type deletedForEveryone')
@@ -306,26 +362,28 @@ async function startServer() {
             content: text,
             type: links.length ? 'link' : 'text',
             links,
+            clientMessageId: requestMessageId,
             replyTo,
             hiddenFromRecipient: blockStatus.blockedBySecond,
             expiresAt: connection.disappearAfterSeconds ? new Date(Date.now() + connection.disappearAfterSeconds * 1000) : null,
           })
-          const publicMessage = { id: String(message._id), sender: String(message.sender), content: message.content, type: message.type, attachment: message.attachment?.url ? message.attachment : null, attachments: message.attachments, links: message.links, replyTo: message.replyTo?.messageId ? { messageId: String(message.replyTo.messageId), senderId: String(message.replyTo.senderId), snippet: message.replyTo.snippet, type: message.replyTo.type } : null, reactions: [], createdAt: message.createdAt, expiresAt: message.expiresAt, deliveredAt: message.deliveredAt, readAt: message.readAt }
-          const event = { connectionId: String(connection._id), message: publicMessage }
+          const visibleMessage = publicMessage(message)
+          const event = { connectionId: String(connection._id), message: visibleMessage, ...(requestMessageId ? { clientMessageId: requestMessageId } : {}) }
           if (blockStatus.blockedBySecond) {
             io.to(`user:${message.sender}`).emit('message:new', event)
           } else {
             io.to(`conversation:${connection._id}`).emit('message:new', event)
             io.to(`user:${message.recipient}`).emit('message:new', event)
           }
-          return callback({ ok: true })
+          return callback({ ok: true, message: visibleMessage })
         } catch (error) {
-          console.error('Socket message failed:', error.message)
+          logError('socket.message_send_failed', error, { userId: String(socket.userId), connectionId, clientMessageId: requestMessageId })
           return callback({ ok: false, message: 'Could not send your message.' })
         }
       })
 
       socket.on('typing:update', async ({ connectionId, isTyping } = {}) => {
+        if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
           if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: Boolean(isTyping) })
@@ -333,6 +391,7 @@ async function startServer() {
       })
 
       socket.on('typing:start', async ({ connectionId } = {}) => {
+        if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
           if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: true })
@@ -340,6 +399,7 @@ async function startServer() {
       })
 
       socket.on('typing:stop', async ({ connectionId } = {}) => {
+        if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
           if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: false })
@@ -357,11 +417,20 @@ async function startServer() {
             { deliveredAt: new Date() },
             { new: true },
           )
-          if (message) io.to(`user:${message.sender}`).emit('message:status', { messageId: String(message._id), deliveredAt: message.deliveredAt, readAt: message.readAt })
+          if (message) {
+            const reader = await User.findById(socket.userId).select('privacy.read')
+            io.to(`user:${message.sender}`).emit('message:status', {
+              messageId: String(message._id),
+              deliveredAt: message.deliveredAt,
+              readAt: reader?.privacy?.read === false ? null : message.readAt,
+            })
+          }
         } catch {}
       })
 
       socket.on('message:react', async ({ messageId, emoji } = {}, callback = () => {}) => {
+        const rate = socketRateLimit(socket, 'reaction', { windowMs: 60_000, max: 80 })
+        if (!rate.allowed) return callback({ ok: false, code: 'RATE_LIMITED', message: 'Too many reactions. Please wait a moment.' })
         if (typeof emoji !== 'string' || !/^[\p{Extended_Pictographic}\uFE0F\u200D]{1,12}$/u.test(emoji)) return callback({ ok: false, message: 'Choose a valid emoji.' })
         try {
           const message = await Message.findById(messageId)
@@ -388,11 +457,14 @@ async function startServer() {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
           if (!connection) return callback({ ok: false })
           if (await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId))) return callback({ ok: false })
+          const reader = await User.findById(socket.userId).select('privacy.read')
           const messages = await Message.find({ connectionRequest: connection._id, recipient: socket.userId, readAt: null, type: { $ne: 'system' }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).select('_id sender deliveredAt')
           if (!messages.length) return callback({ ok: true })
           const now = new Date()
           await Message.updateMany({ _id: { $in: messages.map((message) => message._id) } }, { $set: { deliveredAt: now, readAt: now } })
-          for (const message of messages) io.to(`user:${message.sender}`).emit('message:status', { messageId: String(message._id), deliveredAt: now, readAt: now })
+          if (reader?.privacy?.read !== false) {
+            for (const message of messages) io.to(`user:${message.sender}`).emit('message:status', { messageId: String(message._id), deliveredAt: now, readAt: now })
+          }
           return callback({ ok: true })
         } catch (error) {
           console.error('Mark conversation read failed:', error.message)
@@ -417,7 +489,7 @@ async function startServer() {
       console.log(`Hushnest API running at http://localhost:${PORT}`)
     })
   } catch (error) {
-    console.error('MongoDB connection failed:', error.message)
+    logError('database.connection_failed', error)
     process.exit(1)
   }
 }

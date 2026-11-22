@@ -1,4 +1,4 @@
-import { Bell, BellOff, ChevronLeft, ChevronRight, Copy, Download, FileText, Link as LinkIcon, Play, ShieldBan, Timer, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Copy, Download, FileText, Link as LinkIcon, Pencil, Play, ShieldBan, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 const tabs = [['media', 'Media'], ['links', 'Links'], ['docs', 'Docs']]
@@ -21,6 +21,7 @@ function lastSeenLabel(date) {
 }
 
 export default function FriendProfile({ connection, online, onClose, onShowInChat, onSettingsChange, toast, sharedRevision = 0 }) {
+  const user = connection.user
   const [tab, setTab] = useState('media')
   const [items, setItems] = useState([])
   const [cursor, setCursor] = useState(null)
@@ -32,16 +33,15 @@ export default function FriendProfile({ connection, online, onClose, onShowInCha
   const [counts, setCounts] = useState({ media: 0, links: 0, docs: 0 })
   const [viewerIndex, setViewerIndex] = useState(null)
   const [viewerScale, setViewerScale] = useState(1)
-  const [muted, setMuted] = useState(Boolean(connection.muted))
-  const [muteOptionsOpen, setMuteOptionsOpen] = useState(false)
-  const [disappearOptionsOpen, setDisappearOptionsOpen] = useState(false)
   const [blockedByMe, setBlockedByMe] = useState(Boolean(connection.blockedByMe || connection.blocked))
-  const [disappearAfter, setDisappearAfter] = useState(connection.disappearAfterSeconds || 0)
+  const [nickname, setNickname] = useState(user.nickname || '')
+  const [nicknameDraft, setNicknameDraft] = useState(user.nickname || '')
+  const [editingNickname, setEditingNickname] = useState(false)
+  const [savingNickname, setSavingNickname] = useState(false)
   const sharedScrollRef = useRef(null)
   const loadVersion = useRef(0)
   const loadMoreLock = useRef(false)
   const touchStartX = useRef(null)
-  const user = connection.user
 
   useEffect(() => {
     const controller = new AbortController()
@@ -134,10 +134,10 @@ export default function FriendProfile({ connection, online, onClose, onShowInCha
     return () => { document.body.style.overflow = previousOverflow }
   }, [viewerIndex])
   useEffect(() => {
-    setMuted(Boolean(connection.muted))
     setBlockedByMe(Boolean(connection.blockedByMe || connection.blocked))
-    setDisappearAfter(connection.disappearAfterSeconds || 0)
-  }, [connection.id, connection.muted, connection.blockedByMe, connection.blocked, connection.disappearAfterSeconds])
+    setNickname(user.nickname || '')
+    setNicknameDraft(user.nickname || '')
+  }, [connection.id, connection.blockedByMe, connection.blocked, user.nickname])
 
   const groups = items.reduce((all, item) => ({ ...all, [month(item.createdAt)]: [...(all[month(item.createdAt)] || []), item] }), {})
   const mediaEntries = items.flatMap((item) => item.attachments
@@ -163,22 +163,6 @@ export default function FriendProfile({ connection, online, onClose, onShowInCha
       apply(data)
     } catch (error) { toast(error.message || 'Could not update this setting.', true) }
   }
-  function mute(duration) {
-    action(`/api/chats/${connection.id}/mute`, { duration }, (data) => {
-      setMuted(true)
-      onSettingsChange?.({ muted: true, mutedUntil: data.mutedUntil })
-      setMuteOptionsOpen(false)
-      toast('Chat muted.')
-    }, 'PATCH')
-  }
-  function unmute() {
-    action(`/api/chats/${connection.id}/unmute`, null, (data) => {
-      setMuted(false)
-      onSettingsChange?.({ muted: false, mutedUntil: data.mutedUntil })
-      setMuteOptionsOpen(false)
-      toast('Chat unmuted.')
-    }, 'PATCH')
-  }
   function toggleBlock() {
     if (!blockedByMe && !window.confirm(`Block ${user.name}? They will not be able to message or react to you.`)) return
     action(`/api/users/${user._id || user.id}/${blockedByMe ? 'unblock' : 'block'}`, null, (data) => {
@@ -187,24 +171,35 @@ export default function FriendProfile({ connection, online, onClose, onShowInCha
       toast(data.blocked ? 'Contact blocked.' : 'Contact unblocked.')
     })
   }
-  async function setDisappearing(seconds) {
-    const label = seconds === 86400 ? '24 hours' : seconds === 604800 ? '7 days' : '90 days'
-    if (seconds && !disappearAfter && !window.confirm(`New messages in this chat will disappear after ${label}. Anyone in the chat can still save or screenshot them.`)) return
+
+  async function saveNickname(event) {
+    event.preventDefault()
+    if (savingNickname) return
+    const value = nicknameDraft.trim()
+    if (value.length > 40 || /[\u0000-\u001f\u007f]/u.test(value)) {
+      toast('Contact names must be 40 characters or fewer.', true)
+      return
+    }
+    setSavingNickname(true)
     try {
-      const response = await fetch(`/api/users/connections/${connection.id}/disappearing`, {
+      const response = await fetch(`/api/users/connections/${connection.id}/nickname`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ seconds }),
+        body: JSON.stringify({ nickname: value }),
       })
       const data = await response.json()
-      if (!response.ok) throw new Error(data.message)
-      setDisappearAfter(data.disappearAfterSeconds)
-      setDisappearOptionsOpen(false)
-      onSettingsChange?.({ disappearAfterSeconds: data.disappearAfterSeconds })
-      toast(data.disappearAfterSeconds ? `Messages disappear after ${label}.` : 'Disappearing messages turned off.')
+      if (!response.ok) throw new Error(data.message || 'Could not save this contact name.')
+      const savedNickname = data.nickname || ''
+      setNickname(savedNickname)
+      setNicknameDraft(savedNickname)
+      setEditingNickname(false)
+      onSettingsChange?.({ nickname: savedNickname || null })
+      toast(savedNickname ? 'Contact name saved.' : 'Contact name reset.')
     } catch (error) {
-      toast(error.message || 'Could not update disappearing messages.', true)
+      toast(error.message || 'Could not save this contact name.', true)
+    } finally {
+      setSavingNickname(false)
     }
   }
 
@@ -221,22 +216,14 @@ export default function FriendProfile({ connection, online, onClose, onShowInCha
     navigateViewer(distance < 0 ? 1 : -1)
   }
 
-  return <aside className="friend-drawer" role="dialog" aria-modal="true" aria-label={`${user.name}'s profile`}>
+  const displayName = nickname || user.name
+  return <aside className="friend-drawer" role="dialog" aria-modal="true" aria-label={`${displayName}'s profile`}>
     <header><button type="button" onClick={onClose} aria-label="Close profile"><X size={19} /></button><strong>Contact info</strong></header>
-    <div className="friend-identity">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : <span>{initials(user.name)}</span>}<i className={online ? 'online' : ''} /><h2>{user.name}</h2><p>@{user.username || 'hushnest'} · Hushnest ID {user.connectXId} <button type="button" onClick={copyId} aria-label="Copy Hushnest ID"><Copy size={13} /></button></p><small>{online ? 'Online' : lastSeenLabel(user.lastSeen) || user.about || 'Offline'}</small>{user.about && <em>{user.about}</em>}</div>
-    <div className="friend-actions"><button type="button" onClick={() => setMuteOptionsOpen((open) => !open)}>{muted ? <BellOff size={16} /> : <Bell size={16} />}{muted ? 'Mute options' : 'Mute'}</button><button type="button" onClick={() => setDisappearOptionsOpen((open) => !open)}><Timer size={16} />{disappearAfter ? 'Timer on' : 'Disappearing'}</button><button type="button" onClick={toggleBlock}><ShieldBan size={16} />{blockedByMe ? 'Unblock' : 'Block'}</button></div>
-    {muteOptionsOpen && <div className="mute-options" aria-label="Mute notifications">
-      <button type="button" onClick={() => mute('8h')}>8 hours</button>
-      <button type="button" onClick={() => mute('1w')}>1 week</button>
-      <button type="button" onClick={() => mute('always')}>Always</button>
-      {muted && <button type="button" onClick={unmute}>Unmute</button>}
-    </div>}
-    {disappearOptionsOpen && <div className="mute-options" aria-label="Disappearing message duration">
-      {disappearAfter > 0 && <button type="button" onClick={() => setDisappearing(0)}>Off</button>}
-      <button type="button" onClick={() => setDisappearing(86400)}>24 hours</button>
-      <button type="button" onClick={() => setDisappearing(604800)}>7 days</button>
-      <button type="button" onClick={() => setDisappearing(7776000)}>90 days</button>
-    </div>}
+    <div className="friend-identity">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : <span>{initials(displayName)}</span>}<i className={online ? 'online' : ''} /><h2>{displayName}</h2>{editingNickname
+      ? <form className="friend-nickname-form" onSubmit={saveNickname}><label htmlFor="friend-nickname">Name in your chats</label><input id="friend-nickname" value={nicknameDraft} onChange={(event) => setNicknameDraft(event.target.value)} maxLength={40} autoComplete="off" autoFocus /><div><button type="submit" disabled={savingNickname}>{savingNickname ? 'Saving…' : <><Check size={14} /> Save</>}</button><button type="button" onClick={() => { setNicknameDraft(nickname); setEditingNickname(false) }} disabled={savingNickname}>Cancel</button></div></form>
+      : <button className="friend-nickname-edit" type="button" onClick={() => { setNicknameDraft(nickname); setEditingNickname(true) }}><Pencil size={13} /> {nickname ? 'Change chat name' : 'Set a chat name'}</button>}
+      <p>@{user.username || 'hushnest'} · Hushnest ID {user.connectXId} <button type="button" onClick={copyId} aria-label="Copy Hushnest ID"><Copy size={13} /></button></p><small>{online ? 'Online' : lastSeenLabel(user.lastSeen) || user.about || 'Offline'}</small>{user.about && <em>{user.about}</em>}</div>
+    <div className="friend-actions"><button type="button" onClick={toggleBlock}><ShieldBan size={16} />{blockedByMe ? 'Unblock' : 'Block'}</button></div>
     <div className="friend-tabs" role="tablist" aria-label="Shared items">{tabs.map(([id, label]) => <button type="button" key={id} role="tab" aria-selected={tab === id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{label} <b>{counts[id]}</b></button>)}</div>
     <div className="friend-shared" ref={sharedScrollRef}>
       {loading && <div className={`shared-skeleton ${tab}`} aria-label={`Loading shared ${tab}`}>{Array.from({ length: 6 }, (_, index) => <i key={index} />)}</div>}

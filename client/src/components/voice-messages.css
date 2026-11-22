@@ -122,8 +122,20 @@
   font-size: 12px;
 }
 
+.message-sending {
+  animation: message-send-spin .9s linear infinite;
+}
+
+.message-failed {
+  color: var(--danger);
+}
+
 @keyframes voice-recording-pulse {
   50% { opacity: .35; transform: scale(.8); }
+}
+
+@keyframes message-send-spin {
+  to { transform: rotate(360deg); }
 }
 
 @media (max-width: 540px) {
