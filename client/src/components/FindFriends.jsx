@@ -54,10 +54,14 @@ export default function FindFriends({
   const [incomingRequests, setIncomingRequests] = useState([])
   const [outgoingRequests, setOutgoingRequests] = useState([])
   const [connections, setConnections] = useState([])
+  const [chatSearch, setChatSearch] = useState('')
+  const [chatSearchOpen, setChatSearchOpen] = useState(false)
+  const chatSearchRef = useRef(null)
   const [listTab, setListTab] = useState('chats')
   const [view, setView] = useState('chats')
   const [selectedConnection, setSelectedConnection] = useState(null)
   const [onlineUsers, setOnlineUsers] = useState({})
+  const [typingByConnection, setTypingByConnection] = useState({})
   const [activityByConnection, setActivityByConnection] = useState({})
   const [loadingActivity, setLoadingActivity] = useState(false)
   const [selectedChatForActions, setSelectedChatForActions] = useState(null)
@@ -114,6 +118,18 @@ export default function FindFriends({
     document.addEventListener('pointerdown', clearSelectionOutside)
     return () => document.removeEventListener('pointerdown', clearSelectionOutside)
   }, [selectedChatForActions])
+
+  useEffect(() => {
+    if (!chatSearchOpen) return undefined
+    const closeSearchOutside = (event) => {
+      if (!(event.target instanceof Element)) return
+      if (event.target.closest('.hush-top-chat-search, [aria-label="Search chats"]')) return
+      setChatSearchOpen(false)
+      setChatSearch('')
+    }
+    document.addEventListener('pointerdown', closeSearchOutside)
+    return () => document.removeEventListener('pointerdown', closeSearchOutside)
+  }, [chatSearchOpen])
 
   useEffect(() => {
     if (!connections.length) return undefined
@@ -216,9 +232,13 @@ export default function FindFriends({
     try {
       const response = await fetch(`/api/users/by-id/${connectXId}`, { credentials: 'include' })
       const data = await response.json()
-      if (!response.ok) return toast(data.message || 'User not found.', true)
+      if (!response.ok) {
+        setConnectXId('')
+        return toast(data.message || 'User not found.', true)
+      }
       setMatch(data.user)
     } catch {
+      setConnectXId('')
       toast('Could not reach the server.', true)
     } finally {
       setIsLoading(false)
@@ -302,8 +322,12 @@ export default function FindFriends({
         : []
     })
     .sort((first, second) => new Date(second.message.createdAt) - new Date(first.message.createdAt))
-  const unreadChatCount = connections.reduce((total, connection) => total + (Number(connection.unreadCount) || 0), 0)
+  // The navigation badge represents unread conversations, not every unread message.
+  const unreadChatCount = connections.filter((connection) => Number(connection.unreadCount) > 0).length
   const missedCallCount = callEntries.filter(({ message }) => String(message.sender) !== String(user.id || user._id) && /no answer/i.test(message.content || '')).length
+  const visibleConnections = chatSearch.trim()
+    ? connections.filter((connection) => `${connection.user.nickname || ''} ${connection.user.name || ''} ${preview(connection)}`.toLocaleLowerCase().includes(chatSearch.trim().toLocaleLowerCase()))
+    : connections
 
   return (
     <main className="hushnest-app">
@@ -312,10 +336,12 @@ export default function FindFriends({
           <header className="hush-header">
             <div className="hush-brand"><i><MessageCircle size={17} fill="none" /></i><span>hushnest</span></div>
             <div className="hush-header-actions">
+              <button className="hush-icon-button" type="button" onClick={() => { setChatSearchOpen((open) => !open); window.setTimeout(() => chatSearchRef.current?.focus(), 0) }} aria-label="Search chats" aria-expanded={chatSearchOpen} title="Search chats"><Search size={20} /></button>
               <button className="hush-icon-button hush-notification-button" type="button" onClick={handleEnableNotifications} aria-label={notificationPermission === 'granted' ? 'Notifications enabled' : notificationPermission === 'denied' ? 'Notifications blocked; open browser site settings' : 'Enable notifications'} aria-pressed={notificationPermission === 'granted'} title={notificationPermission === 'granted' ? 'Notifications enabled' : notificationPermission === 'denied' ? 'Notifications blocked; open browser site settings' : 'Enable notifications'}><Bell size={20} />{notificationPermission !== 'granted' && <b />}</button>
               <button className="hush-icon-button" type="button" onClick={onToggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}</button>
             </div>
           </header>
+          {chatSearchOpen && <div className="hush-top-chat-search"><Search size={17} /><input ref={chatSearchRef} value={chatSearch} onChange={(event) => { const value = event.target.value; setChatSearch(value); if (!value.trim()) setChatSearchOpen(false) }} placeholder="Search chats" aria-label="Search chats" /><button type="button" onClick={() => { setChatSearch(''); setChatSearchOpen(false) }} aria-label="Close chat search"><X size={17} /></button></div>}
           <form className={`hush-search${connectXId ? ' has-query' : ''}`} onSubmit={search} noValidate>
             <Search size={19} />
             <input value={connectXId} onChange={(event) => { setConnectXId(event.target.value.replace(/\D/g, '').slice(0, 6)); setMatch(null) }} inputMode="numeric" autoComplete="off" placeholder="Find by Hushnest ID" aria-label="Find by Hushnest ID" />
@@ -331,17 +357,17 @@ export default function FindFriends({
           <div className="hush-list-content">
             {listTab === 'chats' ? (
               connections.length
-                ? connections.map((connection, index) => (
+                ? visibleConnections.length ? visibleConnections.map((connection, index) => (
                   <div className="hush-chat-row-wrap" key={connection.id}>
                     <button className={`hush-chat-row${connection.unreadCount ? ' has-unread' : ''}${String(selectedChatForActions?.id) === String(connection.id) ? ' is-selected' : ''}`} type="button" onClick={() => handleChatRowClick(connection)} onContextMenu={(event) => { event.preventDefault(); setSelectedChatForActions(connection) }} onPointerDown={(event) => startChatSelection(connection, event)} onPointerUp={stopChatSelectionPress} onPointerCancel={stopChatSelectionPress} onPointerMove={stopChatSelectionPress}>
                       <span className="hush-row-main">
                         <span className="hush-row-title"><strong>{connection.user.nickname || connection.user.name}</strong><time>{timeLabel(connection.lastMessage?.createdAt)}</time></span>
-                        <span className="hush-row-preview"><small>{connection.blockedByMe ? 'Blocked' : preview(connection)}</small>{connection.unreadCount > 0 && <i>{connection.unreadCount}</i>}</span>
+                        <span className="hush-row-preview"><small className={typingByConnection[String(connection.id)] ? 'hush-typing-preview' : ''}>{connection.blockedByMe ? 'Blocked' : typingByConnection[String(connection.id)] ? <>typing<span className="hush-typing-dots" aria-label="is typing"><span /><span /><span /></span></> : preview(connection)}</small>{connection.unreadCount > 0 && <i>{connection.unreadCount}</i>}</span>
                       </span>
                     </button>
                     <button className="hush-chat-avatar-button" type="button" onClick={() => connection.user.avatarUrl ? setProfilePhotoPreview({ name: connection.user.nickname || connection.user.name, avatarUrl: connection.user.avatarUrl }) : toast('No profile picture.')} aria-label={`View ${connection.user.nickname || connection.user.name}'s profile photo`}><Avatar name={connection.user.nickname || connection.user.name} src={connection.user.avatarUrl} index={index} online={Boolean(onlineUsers[String(connection.user.id || connection.user._id)])} /></button>
                   </div>
-                ))
+                )) : <p className="hush-empty">No chats match your search.</p>
                 : <p className="hush-empty">No chats yet. Share your ID so friends can find you.</p>
             ) : incomingRequests.length || outgoingRequests.length ? (
               <>
@@ -377,6 +403,11 @@ export default function FindFriends({
             }}
             onActivity={loadWorkspace}
             onPresenceChange={setOnlineUsers}
+            onTypingChange={(connectionId, isTyping) => setTypingByConnection((current) => {
+              const key = String(connectionId)
+              if (Boolean(current[key]) === Boolean(isTyping)) return current
+              return { ...current, [key]: Boolean(isTyping) }
+            })}
           />
         </div>
       </section>

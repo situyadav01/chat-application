@@ -18,6 +18,26 @@ function createLocalMessageId() {
   return `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 }
 
+async function optimizeImageForUpload(file) {
+  if (!/^image\/(jpeg|webp)$/i.test(file.type) || file.size <= 1_000_000 || !('createImageBitmap' in window)) return file
+  try {
+    const bitmap = await createImageBitmap(file)
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(bitmap.width * scale)
+    canvas.height = Math.round(bitmap.height * scale)
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    bitmap.close()
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, file.type === 'image/webp' ? 'image/webp' : 'image/jpeg', 0.86))
+    if (!blob || blob.size >= file.size) return file
+    const extension = file.type === 'image/webp' ? 'webp' : 'jpg'
+    const name = file.name.replace(/\.[^.]+$/, '') || 'photo'
+    return new File([blob], `${name}.${extension}`, { type: blob.type, lastModified: file.lastModified })
+  } catch {
+    return file
+  }
+}
+
 function formatCallDuration(milliseconds) {
   const totalSeconds = Math.floor(milliseconds / 1000)
   const hours = Math.floor(totalSeconds / 3600)
@@ -26,7 +46,7 @@ function formatCallDuration(milliseconds) {
   return [hours, minutes, seconds].map((value) => String(value).padStart(2, '0')).join(':')
 }
 
-export default function Messages({ currentUser, colorMode, onUserUpdate, connections, selectedConnection, onSelect, onActivity, onPresenceChange }) {
+export default function Messages({ currentUser, colorMode, onUserUpdate, connections, selectedConnection, onSelect, onActivity, onPresenceChange, onTypingChange }) {
   const selected = selectedConnection
   const selectedId = selected?.id
   const contactName = selected?.user.nickname || selected?.user.name || ''
@@ -66,6 +86,8 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
   const connectionsRef = useRef(connections)
   const typingTimer = useRef(null)
   const remoteTypingTimer = useRef(null)
+  const typingTimersByConnection = useRef(new Map())
+  const onTypingChangeRef = useRef(onTypingChange)
   const historyRef = useRef(null)
   const swipeRef = useRef(null)
   const recorderRef = useRef(null)
@@ -82,6 +104,7 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
 
   useEffect(() => { selectedRef.current = selected }, [selected])
   useEffect(() => { onPresenceChange?.(onlineUsers) }, [onlineUsers, onPresenceChange])
+  useEffect(() => { onTypingChangeRef.current = onTypingChange }, [onTypingChange])
   useEffect(() => {
     if (!chatMenuOpen) return undefined
 
@@ -283,7 +306,12 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
       showBrowserNotification('New chat', { body: `${peerName || 'A connection'} accepted your request.`, tag: `connection-${connectionId}` })
     })
     socket.on('typing:update', ({ connectionId, userId, isTyping: typing }) => {
-      if (connectionId === selectedRef.current?.id && String(userId) !== String(currentUser.id)) {
+      if (String(userId) === String(currentUser.id)) return
+      const key = String(connectionId)
+      onTypingChangeRef.current?.(key, Boolean(typing))
+      clearTimeout(typingTimersByConnection.current.get(key))
+      if (typing) typingTimersByConnection.current.set(key, setTimeout(() => onTypingChangeRef.current?.(key, false), 5000))
+      if (connectionId === selectedRef.current?.id) {
         setIsTyping(typing)
         clearTimeout(remoteTypingTimer.current)
         if (typing) remoteTypingTimer.current = setTimeout(() => setIsTyping(false), 5000)
@@ -298,7 +326,7 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
       showBrowserNotification(`Incoming call · ${caller}`, { body: 'Tap to return to Hushnest and answer.', tag: `call-${callId}` })
     })
     socket.on('connect_error', () => setNotice('Live messages are unavailable. Check the server.'))
-    return () => { clearTimeout(typingTimer.current); clearTimeout(remoteTypingTimer.current); socket.disconnect() }
+    return () => { clearTimeout(typingTimer.current); clearTimeout(remoteTypingTimer.current); typingTimersByConnection.current.forEach(clearTimeout); socket.disconnect() }
   }, [currentUser.id])
 
   useEffect(() => {
@@ -701,12 +729,13 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
     setReplyingTo(null)
     setUploading(true)
     setNotice('')
-    const form = new FormData()
-    form.append('file', file)
-    form.append('content', content)
-    form.append('clientMessageId', localId)
     socketRef.current?.emit('typing:stop', { connectionId: connection.id })
     try {
+      const uploadFile = await optimizeImageForUpload(file)
+      const form = new FormData()
+      form.append('file', uploadFile)
+      form.append('content', content)
+      form.append('clientMessageId', localId)
       const response = await fetch(`/api/messages/${connection.id}/attachments`, { method: 'POST', credentials: 'include', body: form })
       const data = await response.json()
       if (!response.ok) {
@@ -1000,7 +1029,7 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
             {visibleMessages.map((message, index) => <Fragment key={message.id}>
               {index === 0 || messageDay(visibleMessages[index - 1].createdAt) !== messageDay(message.createdAt) ? <div className="date-divider"><span>{messageDay(message.createdAt)}</span></div> : null}
               <div className={`message-wrap${message.type === 'system' ? ' system-message-wrap' : ''}`}>
-                <div id={`message-${message.id}`} tabIndex={message.type === 'system' ? -1 : 0} onKeyDown={(event) => event.key === 'Delete' && message.type !== 'system' && setDeleteTarget(message)} className={`${String(message.sender) === String(currentUser.id) ? 'message mine' : 'message'}${message.deletedForEveryone ? ' tombstone' : ''}${message.type === 'system' ? ' system-message' : ''}`}>
+                <div id={`message-${message.id}`} tabIndex={message.type === 'system' ? -1 : 0} onKeyDown={(event) => event.key === 'Delete' && message.type !== 'system' && setDeleteTarget(message)} className={`${String(message.sender) === String(currentUser.id) ? 'message mine' : 'message'}${message.type === 'image' && !message.content ? ' media-only' : ''}${message.deletedForEveryone ? ' tombstone' : ''}${message.type === 'system' ? ' system-message' : ''}`}>
                   {message.type === 'system'
                     ? <p>{message.systemEvent === 'call' && <Phone size={13} aria-hidden="true" />} {message.systemEvent === 'call' ? `${String(message.sender) === String(currentUser.id) ? 'You' : contactName} · ${message.content}` : `${String(message.sender) === String(currentUser.id) ? 'You' : contactName} ${message.content}`}</p>
                     : message.deletedForEveryone
@@ -1009,7 +1038,7 @@ export default function Messages({ currentUser, colorMode, onUserUpdate, connect
                 </div>
                 {message.editedAt && !message.deletedForEveryone && <small className="message-edited">Edited</small>}
                 {message.type !== 'system' && <>
-                  <button className="react-open" type="button" onClick={() => message.deletedForEveryone ? setDeleteTarget(message) : setReactionFor(reactionFor === message.id ? null : message.id)} aria-label={message.deletedForEveryone ? 'Delete message' : 'React to message'}>{message.deletedForEveryone ? <Trash2 size={14} /> : '☺'}</button>
+                  <button className="react-open" type="button" onClick={() => message.deletedForEveryone ? setDeleteTarget(message) : setReactionFor(reactionFor === message.id ? null : message.id)} aria-label={message.deletedForEveryone ? 'Delete message' : 'Message actions'} title={message.deletedForEveryone ? 'Delete message' : 'Message actions'}>{message.deletedForEveryone ? <Trash2 size={14} /> : <MoreVertical size={15} />}</button>
                   {reactionFor === message.id && !message.deletedForEveryone && <div className="reaction-picker">{['❤️', '👍', '😂', '😮', '😢', '🙏'].map((emoji) => <button key={emoji} type="button" onClick={() => react(message.id, emoji)}>{emoji}</button>)}<button type="button" className="delete-action" onClick={() => { setReactionFor(null); setDeleteTarget(message) }} aria-label="Delete message"><Trash2 size={14} /></button></div>}
                   {reactionFor === message.id && !message.deletedForEveryone && String(message.sender) === String(currentUser.id) && message.type === 'text' && <button className="message-edit-action" type="button" onClick={() => editMessage(message)}>Edit</button>}
                   {!message.deletedForEveryone && message.reactions?.length > 0 && <div className="reaction-list">{Object.entries(message.reactions.reduce((all, reaction) => ({ ...all, [reaction.emoji]: (all[reaction.emoji] || 0) + 1 }), {})).map(([emoji, count]) => <button type="button" key={emoji} onClick={() => react(message.id, emoji)}>{emoji} {count}</button>)}</div>}

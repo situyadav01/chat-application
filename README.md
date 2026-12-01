@@ -73,6 +73,8 @@ Logging out revokes all active sessions for that account, including other device
 
 Before deploying, configure HTTPS, `MONGODB_URI`, a strong random `JWT_SECRET`, Cloudinary credentials for media, and `CLIENT_ORIGINS`. Verify both frontend and backend builds/health checks and test signup, login/logout, messages, media, calls, and privacy settings in the production environment.
 
+See [DEPLOYMENT.md](./DEPLOYMENT.md) for the production architecture, environment checklist, deploy order, smoke tests, and scaling limitations.
+
 ## Audio calls
 One-to-one audio calls use WebRTC for peer-to-peer media and the authenticated Socket.IO connection for call signaling. Calls require an accepted, unblocked connection, both users online, and microphone permission. Ended and missed calls appear in the conversation with their duration when connected. In production, serve the app over HTTPS so browsers can grant microphone access. The client includes a public STUN server; networks that block direct peer connections may also require a TURN service.
 

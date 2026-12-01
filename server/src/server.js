@@ -50,6 +50,8 @@ app.set('io', io)
 const activeCalls = new Map()
 
 app.disable('x-powered-by')
+// Preserve the real client IP when deployed behind a trusted reverse proxy.
+app.set('trust proxy', process.env.NODE_ENV === 'production' ? 1 : false)
 app.use(cors(corsOptions))
 app.use((req, _res, next) => {
   req.requestId = randomUUID()
@@ -89,6 +91,14 @@ async function startServer() {
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.includes('replace-this')) {
     console.error('Server configuration failed: set JWT_SECRET in server/.env.')
     process.exit(1)
+  }
+  if (process.env.NODE_ENV === 'production') {
+    const missingMediaConfig = ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET']
+      .filter((key) => !process.env[key])
+    if (missingMediaConfig.length) {
+      console.error(`Server configuration failed: missing ${missingMediaConfig.join(', ')} for production media uploads.`)
+      process.exit(1)
+    }
   }
 
   try {
@@ -386,7 +396,11 @@ async function startServer() {
         if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
-          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: Boolean(isTyping) })
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) {
+            const event = { connectionId: String(connection._id), userId: String(socket.userId), isTyping: Boolean(isTyping) }
+            socket.to(`conversation:${connection._id}`).emit('typing:update', event)
+            io.to(`user:${otherUserId(connection, socket.userId)}`).emit('typing:update', event)
+          }
         } catch {}
       })
 
@@ -394,7 +408,11 @@ async function startServer() {
         if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
-          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: true })
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) {
+            const event = { connectionId: String(connection._id), userId: String(socket.userId), isTyping: true }
+            socket.to(`conversation:${connection._id}`).emit('typing:update', event)
+            io.to(`user:${otherUserId(connection, socket.userId)}`).emit('typing:update', event)
+          }
         } catch {}
       })
 
@@ -402,7 +420,11 @@ async function startServer() {
         if (!socketRateLimit(socket, 'typing', { windowMs: 10_000, max: 30 }).allowed) return
         try {
           const connection = await getAcceptedConnection(socket.userId, connectionId)
-          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) socket.to(`conversation:${connection._id}`).emit('typing:update', { connectionId: String(connection._id), userId: String(socket.userId), isTyping: false })
+          if (connection && !(await usersAreBlocked(socket.userId, otherUserId(connection, socket.userId)))) {
+            const event = { connectionId: String(connection._id), userId: String(socket.userId), isTyping: false }
+            socket.to(`conversation:${connection._id}`).emit('typing:update', event)
+            io.to(`user:${otherUserId(connection, socket.userId)}`).emit('typing:update', event)
+          }
         } catch {}
       })
 
@@ -485,8 +507,8 @@ async function startServer() {
       })
     })
 
-    httpServer.listen(PORT, () => {
-      console.log(`Hushnest API running at http://localhost:${PORT}`)
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`Hushnest API listening on port ${PORT}`)
     })
   } catch (error) {
     logError('database.connection_failed', error)

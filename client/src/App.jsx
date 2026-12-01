@@ -16,9 +16,10 @@ export default function App() {
     if (!window.isSecureContext) return "insecure";
     if (!("Notification" in window)) return "unsupported";
     try {
-      const permission = Notification.permission === "default"
-        ? await Notification.requestPermission()
-        : Notification.permission;
+      const permission =
+        Notification.permission === "default"
+          ? await Notification.requestPermission()
+          : Notification.permission;
       setNotificationPermission(permission);
       return permission;
     } catch (error) {

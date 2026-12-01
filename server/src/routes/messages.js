@@ -14,6 +14,11 @@ import { httpRateLimit } from '../middleware/rateLimit.js'
 const router = Router()
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } })
 
+function imageDeliveryUrl(url) {
+  // Preserve the original in Cloudinary but serve a phone-friendly chat rendition.
+  return typeof url === 'string' ? url.replace('/upload/', '/upload/f_auto,q_auto,w_1600,c_limit/') : url
+}
+
 function publicMessage(message) {
   return {
     id: String(message._id), sender: String(message.sender), content: message.content, type: message.type,
@@ -201,7 +206,7 @@ router.post('/:connectionId/attachments', uploadRateLimit, upload.single('file')
     const media = await uploadBuffer(req.file.buffer, { resource_type: kind === 'doc' ? 'raw' : kind === 'audio' ? 'video' : kind, folder: 'connectx/messages' })
     stage = 'save'
     const links = await extractLinks(text)
-    const attachment = { url: media.secure_url, publicId: media.public_id, name: req.file.originalname.slice(0, 120), mime: req.file.mimetype, size: req.file.size, width: media.width || 0, height: media.height || 0, duration: media.duration || 0 }
+    const attachment = { url: image ? imageDeliveryUrl(media.secure_url) : media.secure_url, publicId: media.public_id, name: req.file.originalname.slice(0, 120), mime: req.file.mimetype, size: req.file.size, width: media.width || 0, height: media.height || 0, duration: media.duration || 0 }
     const message = await Message.create({
       connectionRequest: connection._id, sender: req.userId, recipient, content: text,
       type: kind, attachments: [attachment], links, clientMessageId,

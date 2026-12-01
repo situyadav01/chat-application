@@ -26,6 +26,10 @@ export default function useAudioCall({ socket, connections, onNotice }) {
   const acceptedEarlyRef = useRef(null)
   const audioRef = useRef(null)
   const disconnectTimerRef = useRef(null)
+  const ringtoneContextRef = useRef(null)
+  const ringtoneTimerRef = useRef(null)
+  const ringtoneOscillatorsRef = useRef(new Set())
+  const ringtoneActiveRef = useRef(false)
 
   socketRef.current = socket
   connectionsRef.current = connections
@@ -39,6 +43,55 @@ export default function useAudioCall({ socket, connections, onNotice }) {
   function patchCall(patch) {
     if (!callRef.current) return
     replaceCall({ ...callRef.current, ...patch })
+  }
+
+  function stopRingtone() {
+    ringtoneActiveRef.current = false
+    window.clearInterval(ringtoneTimerRef.current)
+    ringtoneTimerRef.current = null
+    ringtoneOscillatorsRef.current.forEach((oscillator) => {
+      try {
+        oscillator.stop()
+      } catch {}
+    })
+    ringtoneOscillatorsRef.current.clear()
+  }
+
+  async function startRingtone() {
+    stopRingtone()
+    ringtoneActiveRef.current = true
+    const AudioContext = window.AudioContext || window.webkitAudioContext
+    if (!AudioContext) return
+
+    const context = ringtoneContextRef.current || new AudioContext()
+    ringtoneContextRef.current = context
+    try {
+      await context.resume()
+    } catch {
+      return
+    }
+    if (!ringtoneActiveRef.current) return
+
+    const ring = () => {
+      if (!ringtoneActiveRef.current) return
+      const startTime = context.currentTime
+      ;[0, 0.48].forEach((offset) => {
+        const oscillator = context.createOscillator()
+        const gain = context.createGain()
+        oscillator.type = 'sine'
+        oscillator.frequency.value = 440
+        gain.gain.setValueAtTime(0.0001, startTime + offset)
+        gain.gain.exponentialRampToValueAtTime(0.12, startTime + offset + 0.02)
+        gain.gain.exponentialRampToValueAtTime(0.0001, startTime + offset + 0.34)
+        oscillator.connect(gain).connect(context.destination)
+        ringtoneOscillatorsRef.current.add(oscillator)
+        oscillator.onended = () => ringtoneOscillatorsRef.current.delete(oscillator)
+        oscillator.start(startTime + offset)
+        oscillator.stop(startTime + offset + 0.35)
+      })
+    }
+    ring()
+    ringtoneTimerRef.current = window.setInterval(ring, 2_000)
   }
 
   function releaseMedia() {
@@ -58,6 +111,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
       socketRef.current?.emit('call:finish', { callId: current.callId, reason })
     }
     acceptedEarlyRef.current = null
+    stopRingtone()
     releaseMedia()
     replaceCall(null)
   }
@@ -162,8 +216,10 @@ export default function useAudioCall({ socket, connections, onNotice }) {
       peerName: connection.user.nickname || connection.user.name,
       peerAvatar: connection.user.avatarUrl || '',
     })
+    void startRingtone()
     if (!navigator.mediaDevices?.getUserMedia) {
       noticeRef.current?.('Microphone access requires a supported browser and a secure connection.')
+      stopRingtone()
       replaceCall(null)
       return
     }
@@ -172,6 +228,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
     } catch (error) {
       if (callRef.current?.attemptId === attemptId) {
+        stopRingtone()
         replaceCall(null)
         noticeRef.current?.(error.name === 'NotAllowedError' ? 'Allow microphone access to make a call.' : 'Could not access your microphone.')
       }
@@ -209,6 +266,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
   async function acceptCall() {
     const incoming = callRef.current
     if (!incoming || incoming.role !== 'incoming' || incoming.status !== 'ringing') return
+    stopRingtone()
     patchCall({ status: 'requesting' })
     let stream
     try {
@@ -270,12 +328,14 @@ export default function useAudioCall({ socket, connections, onNotice }) {
         role: 'incoming',
         status: 'ringing',
       })
+      void startRingtone()
     }
     const onAccepted = ({ callId }) => {
       if (callRef.current?.callId !== callId) {
         if (callRef.current?.role === 'outgoing' && !callRef.current.callId) acceptedEarlyRef.current = callId
         return
       }
+      stopRingtone()
       patchCall({ status: 'connecting' })
       startOffer(callId)
     }
@@ -308,6 +368,7 @@ export default function useAudioCall({ socket, connections, onNotice }) {
     const current = callRef.current
     if (current?.callId) socketRef.current?.emit('call:finish', { callId: current.callId, reason: 'cancelled' })
     acceptedEarlyRef.current = null
+    stopRingtone()
     releaseMedia()
   }, [])
 

@@ -138,6 +138,43 @@
   background: var(--hush-accent-soft);
 }
 
+.hush-top-chat-search {
+  display: flex;
+  min-height: 42px;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 18px 10px;
+  padding: 0 10px;
+  border: 1px solid var(--hush-border);
+  border-radius: 12px;
+  color: var(--hush-muted);
+  background: var(--hush-soft);
+}
+
+.hush-top-chat-search:focus-within {
+  border-color: var(--hush-accent);
+  box-shadow: 0 0 0 3px var(--hush-accent-soft);
+}
+
+.hush-top-chat-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  color: var(--hush-text);
+  background: transparent;
+}
+
+.hush-top-chat-search button {
+  display: grid;
+  place-items: center;
+  border: 0;
+  padding: 4px;
+  color: var(--hush-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
 .hush-notification-button b {
   position: absolute;
   top: 8px;
@@ -811,6 +848,22 @@
   background: var(--hush-accent-soft);
 }
 
+.hush-conversation-pane .message.media-only {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.hush-conversation-pane .message.media-only .message-media {
+  display: block;
+  max-width: min(100%, 420px);
+  max-height: min(60vh, 480px);
+  border-radius: 14px;
+  background: transparent;
+  object-fit: contain;
+}
+
 .hush-conversation-pane .message p {
   overflow-wrap: anywhere;
 }
@@ -874,6 +927,50 @@
 .hush-conversation-pane .empty-copy,
 .hush-conversation-pane .typing-copy {
   color: var(--hush-muted);
+}
+
+.hush-typing-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--hush-accent) !important;
+  font-weight: 700;
+}
+
+.hush-typing-dots,
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.hush-typing-dots span,
+.typing-dots i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: hush-typing-bounce 1s ease-in-out infinite;
+  opacity: .45;
+  transform: none;
+}
+
+.hush-typing-dots span:nth-child(2),
+.typing-dots i:nth-child(2) { animation-delay: .16s; }
+.hush-typing-dots span:nth-child(3),
+.typing-dots i:nth-child(3) { animation-delay: .32s; }
+
+/* Keep the chat-list preview dots moving in a subtle attention wave. */
+.hush-row-preview .hush-typing-dots span {
+  animation: hush-typing-bounce 1s ease-in-out infinite;
+  opacity: .45;
+  transform: none;
+}
+
+@keyframes hush-typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: .35; }
+  30% { transform: translateY(-3px); opacity: 1; }
 }
 
 .hush-page-header {
@@ -1544,8 +1641,11 @@ button.hush-setting-row {
     position: fixed;
     z-index: 10;
     inset: 0;
+    height: 100dvh;
+    max-height: 100dvh;
     display: block;
     padding: 0;
+    overflow: hidden;
   }
 
   .hush-chat-screen.has-open-chat ~ .hush-bottom-nav {
@@ -1558,7 +1658,8 @@ button.hush-setting-row {
 
   .hush-chat-screen.has-open-chat .hush-conversation-pane .messages-layout,
   .hush-chat-screen.has-open-chat .hush-conversation-pane .conversation-panel {
-    height: 100%;
+    height: 100dvh;
+    min-height: 0;
   }
 
   .hush-chat-screen.has-open-chat .hush-conversation-pane .conversation-panel {
@@ -1567,7 +1668,25 @@ button.hush-setting-row {
 
   .hush-chat-screen.has-open-chat .hush-conversation-pane .conversation-title {
     min-height: 53px;
+    flex: 0 0 auto;
     padding-bottom: 8px;
+  }
+
+  /* Keep the chat actions (including the three-dot menu) visible on narrow phones. */
+  .hush-chat-screen.has-open-chat .hush-conversation-pane .chat-actions {
+    display: flex;
+    flex: 0 0 auto;
+    visibility: visible;
+    opacity: 1;
+  }
+
+  .hush-chat-screen.has-open-chat .hush-conversation-pane .chat-actions > button {
+    display: grid;
+    flex: 0 0 37px;
+    width: 37px;
+    min-width: 37px;
+    height: 37px;
+    place-items: center;
   }
 
   .hush-chat-screen.has-open-chat .hush-conversation-pane .mobile-chat-back {
@@ -1583,6 +1702,8 @@ button.hush-setting-row {
   }
 
   .hush-chat-screen.has-open-chat .hush-conversation-pane .message-history {
+    min-height: 0;
+    overflow-y: auto;
     padding: 12px 1px;
   }
 
